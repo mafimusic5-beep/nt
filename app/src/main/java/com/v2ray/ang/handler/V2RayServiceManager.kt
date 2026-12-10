@@ -186,6 +186,7 @@ object V2RayServiceManager {
      * @param context The context from which the service is started.
      */
     private fun startContextService(context: Context, explicitUserStart: Boolean = false): Boolean {
+        if (com.v2ray.ang.update.AndroidUpdates.blocked(context)) return false
         val guid = MmkvManager.getSelectServer()
         if (coreController.isRunning) {
             if (guid != null && guid == currentGuid) {

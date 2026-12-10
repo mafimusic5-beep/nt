@@ -103,6 +103,7 @@ class PremiumActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lifecycle.addObserver(com.v2ray.ang.update.UpdatePrompts(this))
 
         val systemBarsColor = AndroidColor.rgb(255, 255, 255)
         WindowCompat.setDecorFitsSystemWindows(window, true)
