@@ -4,7 +4,7 @@ The existing Windows publisher gains two private stores, `android` and `android-
 
 ## Staging
 
-Apply `platforms.patch` at the root of the Windows source checkout against its staged publisher modules and ReleaseManifestTool. Review the diff against the deployed modules before any rollout. Keep the existing Windows directories and routes. The existing read-only update service needs GET/HEAD forwarding for /v1/android/ and /v1/android-tv/. Under its existing private store provision android/archive and android-tv/archive with the same publisher/read-only API permissions as the Windows archive. Register the updated release routes in the existing admin bot. No second poller or public upload endpoint is needed.
+Apply `platforms.patch` at the root of the Windows source checkout against its staged publisher modules and ReleaseManifestTool. Review the diff against the deployed modules before any rollout. Keep the existing Windows directories and routes. The existing read-only update service needs GET/HEAD forwarding for /v1/android/ and /v1/android-tv/. Under its existing private store provision android/archive and android-tv/archive with the same publisher/read-only API permissions as the Windows archive. Register the updated release routes in the existing admin bot. Each Android channel defaults to staging only. Its own publication switch is SKRYON_ANDROID_PUBLISH_ENABLED or SKRYON_ANDROID_TV_PUBLISH_ENABLED. No second poller or public upload endpoint is needed.
 
 ## Preparing a future release
 

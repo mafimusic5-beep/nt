@@ -1,13 +1,14 @@
 --- a/tools/WindowsUpdateApi/ecdsa-publisher-staged/tg_release_routes.py
 +++ b/tools/WindowsUpdateApi/ecdsa-publisher-staged/tg_release_routes.py
-@@ -27,9 +27,14 @@
+@@ -27,9 +27,15 @@
      Path(os.getenv('SKRYON_UPDATE_STORE', '/var/lib/skryon-updates')),
      enabled=os.getenv('SKRYON_RELEASE_PUBLISH_ENABLED', '0').lower() in ('1','true','yes','on'),
  )
 +_STORES = {"release": _STORE}
 +for prefix, channel in (("mobile", "android"), ("tv", "android-tv")):
++    flag = "SKRYON_" + channel.upper().replace("-", "_") + "_PUBLISH_ENABLED"
 +    _STORES[prefix] = ReleaseStore(_STORE.staging / channel, _STORE.update_store / channel,
-+                                   enabled=_STORE.enabled, channel=channel)
++                                   enabled=os.getenv(flag, "0").lower() in ("1", "true", "yes", "on"), channel=channel)
 +
  _MUTEX = asyncio.Lock()
  # Confirmation token expiry is intentionally memory-only: restart invalidates approvals.
@@ -16,7 +17,7 @@
  
  
  def _private_admin(message: Message) -> bool:
-@@ -42,18 +47,18 @@
+@@ -42,18 +48,18 @@
                  query.message.chat.type == 'private')
  
  
@@ -41,7 +42,25 @@
                 if entry.is_dir() and re.fullmatch('[0-9a-f]{64}', entry.name)]
      if len(matches) != 1:
          raise ReleaseError('Release missing or ambiguous; upload manifest again')
-@@ -80,7 +85,16 @@
+@@ -64,13 +70,13 @@
+     if not _private_admin(message):
+         return
+     await message.answer(
+-        'Релизы Skryon для Windows\n'
+-        '1. Пришли SkryonRelease-BUILD.json (подписанный на компьютере).\n'
++        'Релизы Skryon для Windows, Android и Android TV\n'
++        '1. Пришли подписанный JSON для нужной платформы.\n'
+         '2. Пришли все файлы .skpart из папки релиза.\n'
+         '3. Нажми «Проверить файлы», затем «Выпустить обновление».\n'
+         'Бот проверяет цифровую подпись манифеста, SHA-256 и версию установщика.\n'
+-        + ('Публикация включена.' if _STORE.enabled else
+-           'Публикация пока выключена на сервере. Загрузка и проверка доступны.'))
++        + '\n'.join(f'{name}: {"включено" if _STORES[route].enabled else "выключено"}'
++                    for name, route in (("Windows", "release"), ("Android", "mobile"), ("Android TV", "tv"))))
+ 
+ 
+ async def release_file(message: Message) -> None:
+@@ -80,7 +86,16 @@
      if not doc:
          return
      filename = doc.file_name or ''
@@ -59,7 +78,7 @@
      is_chunk = bool(CHUNK_RE.fullmatch(filename) or COMPACT_CHUNK_RE.fullmatch(filename))
      if not is_manifest and not is_chunk:
          # The existing bot can ignore all unrelated files.
-@@ -91,14 +105,14 @@
+@@ -91,14 +106,14 @@
          return
      if is_chunk:
          try:
@@ -76,7 +95,7 @@
                                               delete=False) as dest:
                  temp_path = Path(dest.name)
              telegram_file = await message.bot.get_file(doc.file_id)
-@@ -106,24 +120,24 @@
+@@ -106,24 +121,24 @@
              if temp_path.stat().st_size != expected_size:
                  raise ReleaseError('Telegram file size differs from declared size')
              if is_manifest:
@@ -107,7 +126,7 @@
          except (ReleaseError, OSError) as exc:
              log.warning('Release upload rejected (%s): %s', filename, exc)
              await message.answer(f'❌ Файл не принят: {exc}')
-@@ -139,58 +153,59 @@
+@@ -139,58 +154,59 @@
      if not _private_callback(query):
          await query.answer('Недостаточно прав', show_alert=True)
          return
@@ -189,7 +208,7 @@
                  log.warning('SKRYON_RELEASE_PUBLISHED build=%s version=%s code=%s sha=%s',
                              final.build, final.version, final.version_code, final.sha256)
                  await query.message.answer(
-@@ -207,4 +222,5 @@
+@@ -207,4 +223,5 @@
  def register_release_routes(dp: Dispatcher) -> None:
      dp.message.register(release_help, Command('release'))
      dp.message.register(release_file, F.document)
