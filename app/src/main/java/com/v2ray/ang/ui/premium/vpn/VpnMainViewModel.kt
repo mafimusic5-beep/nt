@@ -979,6 +979,12 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
         )
 
         connectJob = viewModelScope.launch {
+            val updateContext = getApplication<android.app.Application>()
+            com.v2ray.ang.update.AndroidUpdates.check(updateContext)
+            if (com.v2ray.ang.update.AndroidUpdates.blocked(updateContext)) {
+                setDisconnectedWithError("Требуется обновление Skryon.")
+                return@launch
+            }
             refreshDaemonStateIfUnknown()
             // The UI can temporarily report Disconnected after an Activity
             // recreation even when the other process still owns a working TUN.

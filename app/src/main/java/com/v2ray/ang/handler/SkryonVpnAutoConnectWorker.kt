@@ -170,6 +170,8 @@ internal class SkryonVpnAutoConnectWorker(
         // disallowed VPN app's own network from ConnectivityManager; its
         // short-lived daemon pulse prevents a false "stale session" cleanup.
         if (SkryonVpnConnectionIntent.isVpnServiceAlive()) return Result.success()
+        com.v2ray.ang.update.AndroidUpdates.check(applicationContext)
+        if (com.v2ray.ang.update.AndroidUpdates.blocked(applicationContext)) return Result.success()
         val networkPresent = vpnNetworkPresent() ?: return Result.retry()
         if (networkPresent) {
             // The VPN service owns its current session even when its Xray

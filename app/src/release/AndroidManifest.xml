@@ -7,7 +7,6 @@
     <uses-feature android:name="android.hardware.camera.autofocus" tools:node="remove" />
     <uses-feature android:name="android.hardware.camera.front" tools:node="remove" />
     <uses-feature android:name="android.hardware.camera.flash" tools:node="remove" />
-    <uses-feature android:name="android.software.leanback" tools:node="remove" />
 
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:node="remove" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" tools:node="remove" />
@@ -28,6 +27,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
         <activity android:name=".ui.ScannerActivity" tools:node="remove" />
