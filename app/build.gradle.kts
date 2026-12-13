@@ -12,7 +12,7 @@ plugins {
 }
 
 /** Must match [android.defaultConfig.versionCode] (used in [androidComponents] per-ABI overrides). */
-val appVersionCode = 818
+val appVersionCode = 819
 
 android {
     namespace = "com.v2ray.ang"
@@ -23,7 +23,7 @@ android {
         minSdk = 24
         targetSdk = 36
         versionCode = appVersionCode
-        versionName = "2.1.18-qa"
+        versionName = "2.1.19-qa"
         buildConfigField("int", "SKRYON_VERSION_CODE", appVersionCode.toString())
 
         // Emery orchestrator API on deployed VPS backend.

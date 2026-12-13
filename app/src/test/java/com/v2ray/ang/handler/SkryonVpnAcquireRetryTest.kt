@@ -12,6 +12,7 @@ class SkryonVpnAcquireRetryTest {
             "assignment_install_in_progress",
             "assignment_maintenance_in_progress",
             "assignment_state_changed_retry",
+            "traffic_policy_not_applied",
         )) {
             assertTrue(shouldRetrySkryonAcquire(reason, 0))
             assertTrue(shouldRetrySkryonAcquire(reason, 1))
@@ -49,6 +50,23 @@ class SkryonVpnAcquireRetryTest {
         org.junit.Assert.assertEquals("same-device-lease", result.getOrThrow())
         org.junit.Assert.assertEquals(2, calls)
         org.junit.Assert.assertEquals(listOf(2000L), waits)
+    }
+
+    @Test
+    fun temporaryPolicyAcknowledgementFailureRecovers() = kotlinx.coroutines.runBlocking {
+        var calls = 0
+        val waits = mutableListOf<Long>()
+        val result = retrySkryonAcquire(wait = { waits.add(it); Unit }) {
+            calls++
+            if (calls == 1) {
+                Result.failure(IllegalStateException("traffic_policy_not_applied"))
+            } else {
+                Result.success("confirmed-policy-config")
+            }
+        }
+        org.junit.Assert.assertEquals("confirmed-policy-config", result.getOrThrow())
+        org.junit.Assert.assertEquals(2, calls)
+        org.junit.Assert.assertEquals(listOf(1_000L), waits)
     }
 
     @Test

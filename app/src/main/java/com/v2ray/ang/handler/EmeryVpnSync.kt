@@ -30,7 +30,9 @@ internal fun shouldRetrySkryonAcquire(reason: String?, retriesDone: Int): Boolea
         "network" -> retriesDone == 0
         "assignment_install_in_progress",
         "assignment_maintenance_in_progress",
-        "assignment_state_changed_retry" -> retriesDone < 2
+        "assignment_state_changed_retry",
+        // The API releases the lease when the pool has not confirmed the policy.
+        "traffic_policy_not_applied" -> retriesDone < 2
         else -> false
     }
 
