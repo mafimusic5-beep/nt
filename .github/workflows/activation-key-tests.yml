@@ -174,8 +174,12 @@ jobs:
             echo "Starting acceptance emulator for $image_type"
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
             emulator -accel-check
+            emulator_args=()
+            if [[ "$image_type" == android-tv ]]; then
+              emulator_args=(-qemu -qmp tcp:127.0.0.1:45570,server=on,wait=off)
+            fi
             emulator -avd skryon-ci -port 5556 -no-window -no-audio -no-snapshot \
-              -memory 2048 -gpu swiftshader -accel on > "$RUNNER_TEMP/skryon-emulator.log" 2>&1 &
+              -memory 2048 -gpu swiftshader -accel on "${emulator_args[@]}" > "$RUNNER_TEMP/skryon-emulator.log" 2>&1 &
             emulator_pid=$!
             booted=false
             boot_deadline=$((SECONDS + 240))
@@ -205,6 +209,9 @@ jobs:
               -e tvStreamFixture 1 -e soakSeconds 120 com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
               | tee "$RUNNER_TEMP/skryon-tun-tests.log"
             grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-tun-tests.log"
+            if [[ "$image_type" == android-tv ]]; then
+              timeout 9m python3 tools/android-qa/verify_tv_ethernet_recovery.py --serial "$serial" --qmp-port 45570
+            fi
             cleanup_avd
             emulator_pid=
             avdmanager delete avd --name skryon-ci
