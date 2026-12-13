@@ -147,6 +147,16 @@ jobs:
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           fi
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$sdk_root"
+          export PATH="$sdk_root/platform-tools:$sdk_root/emulator:$PATH"
+          for sdk_bin in "$sdk_root"/cmdline-tools/latest/bin "$sdk_root"/cmdline-tools/*/bin; do
+            if [[ -x "$sdk_bin/sdkmanager" && -x "$sdk_bin/avdmanager" ]]; then
+              export PATH="$sdk_bin:$PATH"
+              break
+            fi
+          done
+          command -v sdkmanager avdmanager adb emulator
           export ANDROID_AVD_HOME="$RUNNER_TEMP/skryon-acceptance-avds"
           mkdir -p "$ANDROID_AVD_HOME"
           serial=emulator-5556
