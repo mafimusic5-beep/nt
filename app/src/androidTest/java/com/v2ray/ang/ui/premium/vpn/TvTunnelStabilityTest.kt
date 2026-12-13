@@ -63,6 +63,8 @@ class TvTunnelStabilityTest {
         assertTrue("The fixture requires a fresh profile store", MmkvManager.getSelectServer().isNullOrEmpty())
         assertNull("Grant VPN consent on the isolated fixture before running it", VpnService.prepare(app))
         val arguments = InstrumentationRegistry.getArguments()
+        val soakSeconds = arguments.getString("soakSeconds")?.toInt()
+        require(soakSeconds == null || soakSeconds in 60..86_400)
         val mode = arguments.getString("outageMode", "endpoint")
         require(mode in setOf("endpoint", "physical"))
         val durations = arguments.getString("outageSeconds", "10,60,300").split(',').map(String::toInt)
@@ -118,6 +120,29 @@ class TvTunnelStabilityTest {
             waitFor("UI observes daemon") { vm.uiState.value.connectionState == VpnConnectionState.Connecting }
             receiveStream()
             Log.i("SkryonTvTest", "Initial 2 MiB verified through TUN $initialTunnel")
+            if (soakSeconds != null) {
+                // Leave only the foreground VPN service running. Each sample
+                // comes from the routed shell UID and checks the actual bytes.
+                instrumentation.runOnMainSync { store.viewModelStore.clear() }
+                val start = SystemClock.elapsedRealtime()
+                val duration = soakSeconds * 1_000L
+                var sampleAt = 0L
+                while (true) {
+                    val elapsed = SystemClock.elapsedRealtime() - start
+                    assertTrue("Background TUN sample missed at ${sampleAt / 1_000}s", elapsed - sampleAt <= 15_000L)
+                    assertEquals("TUN changed before the background sample", initialTunnel, tunnel())
+                    receiveStream()
+                    assertEquals("TUN changed during the background sample", initialTunnel, tunnel())
+                    Log.i("SkryonTvTest", "SOAK_SAMPLE seconds=${elapsed / 1_000} handle=$initialTunnel bytes=${payload.size}")
+                    if (sampleAt == duration) break
+                    sampleAt = minOf(sampleAt + 60_000L, duration)
+                    SystemClock.sleep((start + sampleAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                }
+                SkryonVpnConnectionIntent.markUserDisconnected()
+                V2RayServiceManager.stopVService(app)
+                waitFor("manual OFF closes tunnel after background soak") { tunnel() == null }
+                return
+            }
             assertTrue("duplicate start accepted", V2RayServiceManager.startVService(app, guid))
             SystemClock.sleep(1200)
             assertEquals("duplicate start must retain tunnel", initialTunnel, tunnel())

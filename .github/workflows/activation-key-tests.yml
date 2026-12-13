@@ -134,7 +134,7 @@ jobs:
               raise SystemExit("Android package and signed protocol must share appVersionCode")
           print(f"Android {name.group(1)}, signed protocol {code.group(1)}")
           PY
-      - name: Assemble Playstore debug
-        run: ./gradlew :app:assemblePlaystoreDebug --no-daemon --stacktrace
+      - name: Assemble Playstore debug and instrumentation tests
+        run: ./gradlew :app:assemblePlaystoreDebug :app:assemblePlaystoreDebugAndroidTest --no-daemon --stacktrace
       - name: Run Playstore debug unit tests
         run: ./gradlew :app:testPlaystoreDebugUnitTest --no-daemon --stacktrace
