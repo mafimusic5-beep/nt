@@ -122,30 +122,15 @@ jobs:
           from pathlib import Path
 
           gradle = Path("app/build.gradle.kts").read_text()
-          code = re.search(r'(?m)^\s*val appVersionCode\s*=\s*(\d+)\s*
-      - name: Assemble Playstore debug
-        run: ./gradlew :app:assemblePlaystoreDebug --no-daemon --stacktrace
-      - name: Run Playstore debug unit tests
-        run: ./gradlew :app:testPlaystoreDebugUnitTest --no-daemon --stacktrace
-, gradle)
-          name = re.search(r'(?m)^\s*versionName\s*=\s*"(\d+\.\d+\.\d+(?:-qa)?)"\s*
-      - name: Assemble Playstore debug
-        run: ./gradlew :app:assemblePlaystoreDebug --no-daemon --stacktrace
-      - name: Run Playstore debug unit tests
-        run: ./gradlew :app:testPlaystoreDebugUnitTest --no-daemon --stacktrace
-, gradle)
+          code = re.search(r'(?m)^\s*val appVersionCode\s*=\s*(\d+)\s*$', gradle)
+          name = re.search(r'(?m)^\s*versionName\s*=\s*"(\d+\.\d+\.\d+(?:-qa)?)"\s*$', gradle)
           signed_code = re.search(
               r'buildConfigField\(\s*"int"\s*,\s*"SKRYON_VERSION_CODE"\s*,\s*appVersionCode\.toString\(\)\s*\)',
               gradle,
           )
           if not code or int(code.group(1)) < 718 or not name:
               raise SystemExit("Invalid Android build version or protocol code below 718")
-          if not re.search(r'(?m)^\s*versionCode\s*=\s*appVersionCode\s*
-      - name: Assemble Playstore debug
-        run: ./gradlew :app:assemblePlaystoreDebug --no-daemon --stacktrace
-      - name: Run Playstore debug unit tests
-        run: ./gradlew :app:testPlaystoreDebugUnitTest --no-daemon --stacktrace
-, gradle) or not signed_code:
+          if not re.search(r'(?m)^\s*versionCode\s*=\s*appVersionCode\s*$', gradle) or not signed_code:
               raise SystemExit("Android package and signed protocol must share appVersionCode")
           print(f"Android {name.group(1)}, signed protocol {code.group(1)}")
           PY
