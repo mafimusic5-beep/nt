@@ -144,9 +144,6 @@ jobs:
         run: |
           set -euo pipefail
           test -c /dev/kvm
-          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          fi
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           export ANDROID_HOME="$sdk_root"
           export PATH="$sdk_root/platform-tools:$sdk_root/emulator:$PATH"
@@ -163,8 +160,8 @@ jobs:
           emulator_pid=
           cleanup_avd() {
             if [[ -n "$emulator_pid" ]]; then
-              adb -s "$serial" logcat -d -s SkryonTvTest:I || true
-              adb -s "$serial" emu kill || true
+              timeout 10s adb -s "$serial" logcat -d -s SkryonTvTest:I || true
+              timeout 10s adb -s "$serial" emu kill || true
               kill "$emulator_pid" 2>/dev/null || true
               wait "$emulator_pid" 2>/dev/null || true
             fi
@@ -174,13 +171,17 @@ jobs:
             image="system-images;android-36;$image_type;x86_64"
             sdkmanager --install "$image"
             printf 'no\n' | avdmanager create avd --force --name skryon-ci --package "$image"
+            echo "Starting acceptance emulator for $image_type"
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+            emulator -accel-check
             emulator -avd skryon-ci -port 5556 -no-window -no-audio -no-snapshot \
               -memory 2048 -gpu swiftshader -accel on > "$RUNNER_TEMP/skryon-emulator.log" 2>&1 &
             emulator_pid=$!
             booted=false
-            for attempt in {1..120}; do
+            boot_deadline=$((SECONDS + 240))
+            while (( SECONDS < boot_deadline )); do
               if ! kill -0 "$emulator_pid" 2>/dev/null; then break; fi
-              if [[ "$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+              if [[ "$(timeout 5s adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
                 booted=true
                 break
               fi
@@ -195,12 +196,12 @@ jobs:
             fi
             adb -s "$serial" install app/build/outputs/apk/playstore/debug/app-playstore-universal-debug.apk
             adb -s "$serial" install app/build/outputs/apk/androidTest/playstore/debug/app-playstore-debug-androidTest.apk
-            adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.update.SignedChannelTest \
+            timeout 90s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.update.SignedChannelTest \
               com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-signed-tests.log"
             grep -F 'OK (3 tests)' "$RUNNER_TEMP/skryon-signed-tests.log"
             # Consent for the disposable test guest only.
             adb -s "$serial" shell appops set com.skryon.shield ACTIVATE_VPN allow
-            adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
+            timeout 240s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
               -e tvStreamFixture 1 -e soakSeconds 120 com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
               | tee "$RUNNER_TEMP/skryon-tun-tests.log"
             grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-tun-tests.log"
