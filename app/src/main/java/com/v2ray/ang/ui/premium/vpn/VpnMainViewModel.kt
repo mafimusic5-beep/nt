@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -58,7 +59,6 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
     private companion object {
         // Availability is authoritative only while a recent HTTP response exists.
         // Keep names visible from the local snapshot when connectivity fails.
-        const val REGION_STATUS_MAX_AGE_MS = 30_000L
         const val DEFAULT_ACCESS_KEY = "DEV"
         const val DEFAULT_REGION_TITLE = "Регион"
         const val SERVICE_STATE_RECHECK_DELAY_MS = 1_500L
@@ -117,6 +117,7 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
                 AppConfig.MSG_STATE_RUNNING,
                 AppConfig.MSG_STATE_START_SUCCESS -> {
                     daemonRunning = true
+                    if (_uiState.value.disconnectInProgress) return
                     stopRequested = false
                     stateWaiter?.complete(true)
                     stateWaiter = null
@@ -125,6 +126,9 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
 
                 AppConfig.MSG_STATE_NOT_RUNNING,
                 AppConfig.MSG_STATE_STOP_SUCCESS -> {
+                    val preStartStateReply = key == AppConfig.MSG_STATE_NOT_RUNNING &&
+                        stateWaiter != null && stopWaiter == null && !awaitingStartConfirmation &&
+                        _uiState.value.connectionState == VpnConnectionState.Connecting
                     val wasExpectedStop = stopRequested || stopWaiter != null
                     daemonRunning = false
                     stopRequested = false
@@ -132,10 +136,11 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
                     stateWaiter = null
                     stopWaiter?.complete(true)
                     stopWaiter = null
-                    onDaemonStopped(wasExpectedStop)
+                    if (!preStartStateReply) onDaemonStopped(wasExpectedStop)
                 }
 
                 AppConfig.MSG_STATE_START_FAILURE -> {
+                    if (_uiState.value.disconnectInProgress) return
                     daemonRunning = false
                     awaitingStartConfirmation = false
                     stateWaiter?.complete(false)
@@ -192,24 +197,26 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    private suspend fun refreshDaemonStateIfUnknown() {
-        if (daemonRunning != null) return
+    private suspend fun refreshDaemonStateForConnect(): Boolean? {
+        if (daemonRunning == false && !SkryonVpnConnectionIntent.isVpnServiceAlive()) return false
         val waiter = CompletableDeferred<Boolean>()
         stateWaiter = waiter
         requestServiceState()
-        withTimeoutOrNull(1_500L) { waiter.await() }
-        if (stateWaiter === waiter) {
-            stateWaiter = null
+        val response = try {
+            withTimeoutOrNull(1_500L) { waiter.await() }
+        } finally {
+            if (stateWaiter === waiter) stateWaiter = null
         }
         VpnUiDebugLogger.log(
             hypothesisId = "H-LIFECYCLE",
-            location = "VpnMainViewModel.kt:refreshDaemonStateIfUnknown",
+            location = "VpnMainViewModel.kt:refreshDaemonStateForConnect",
             message = "daemon state refresh completed",
             runId = "vpn-connect",
             data = JSONObject()
-                .put("runtimeRunning", daemonRunning == true)
-                .put("reason", if (daemonRunning == null) "no_service_response" else "service_response"),
+                .put("runtimeRunning", response == true)
+                .put("reason", if (response == null) "no_service_response" else "service_response"),
         )
+        return response
     }
 
     /**
@@ -230,6 +237,7 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
         }
         return coreRespondedRunning || SkryonVpnConnectionIntent.isVpnServiceAlive()
     }
+
 
     private fun scheduleServiceStateRecheck() {
         serviceStateRecheckJob?.cancel()
@@ -259,15 +267,34 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
 
     private fun releaseCurrentVpnSession() {
         val accessKey = savedActivationCode()
-        val sessionId = MmkvManager.decodeSettingsString(SKRYON_VPN_SESSION_ID_PREF, "")
-            ?.trim().orEmpty()
-        if (sessionId.isBlank()) return
-        MmkvManager.encodeSettings(SKRYON_VPN_SESSION_ID_PREF, "")
-        if (accessKey.isBlank()) return
+        val sessionId = savedVpnSessionId()
+        if (accessKey.isBlank() || sessionId.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
-            EmeryBackendClient.releaseVpnSession(accessKey, sessionId)
+            EmeryVpnSync.connectionMutex.withLock {
+                if (savedVpnSessionId() == sessionId) releasePendingVpnSession(accessKey)
+            }
         }
     }
+
+    private fun savedVpnSessionId(): String =
+        MmkvManager.decodeSettingsString(SKRYON_VPN_SESSION_ID_PREF, "")?.trim().orEmpty()
+
+    private suspend fun releasePendingVpnSession(accessKey: String): Result<Unit> {
+        val sessionId = savedVpnSessionId()
+        if (sessionId.isBlank()) return Result.success(Unit)
+        val released = EmeryBackendClient.releaseVpnSession(accessKey, sessionId)
+        if (released.isSuccess ||
+            released.exceptionOrNull()?.message in setOf("vpn_session_mismatch", "vpn_session_expired")
+        ) {
+            if (savedVpnSessionId() == sessionId) {
+                MmkvManager.encodeSettings(SKRYON_VPN_SESSION_ID_PREF, "")
+            }
+            return Result.success(Unit)
+        }
+        // Keep the ID for a bounded retry when connectivity returns.
+        return released
+    }
+
 
     private fun onDaemonStarted() {
         serviceStateRecheckJob?.cancel()
@@ -593,8 +620,7 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
         serversJob = viewModelScope.launch {
             val now = System.currentTimeMillis()
             _uiState.update { state ->
-                val stale = state.regionsLastUpdatedAtMillis <= 0L ||
-                    now - state.regionsLastUpdatedAtMillis > REGION_STATUS_MAX_AGE_MS
+                val stale = !VpnRegionFetchPolicy.isFresh(state.regionsLastUpdatedAtMillis, now)
                 state.copy(
                     activationKey = savedActivationCode().ifBlank {
                         state.activationKey.ifBlank { DEFAULT_ACCESS_KEY }
@@ -611,9 +637,20 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
 
-            val result = withTimeoutOrNull(3_500L) {
-                EmeryBackendClient.fetchVpnServers()
-            } ?: Result.failure(IllegalStateException("server_list_timeout"))
+            // A TV may need a few seconds for its first DNS/TLS handshake.
+            // Retry once immediately instead of leaving the picker disabled
+            // until the next 15-second UI poll. Never invent online status.
+            var result: Result<List<EmeryBackendClient.BackendServer>> =
+                Result.failure(IllegalStateException("server_list_timeout"))
+            for (attempt in 0 until VpnRegionFetchPolicy.MAX_ATTEMPTS) {
+                result = withTimeoutOrNull(VpnRegionFetchPolicy.REQUEST_TIMEOUT_MS) {
+                    EmeryBackendClient.fetchVpnServers()
+                } ?: Result.failure(IllegalStateException("server_list_timeout"))
+                if (result.isSuccess || !VpnRegionFetchPolicy.shouldRetry(result.exceptionOrNull(), attempt)) {
+                    break
+                }
+                delay(VpnRegionFetchPolicy.RETRY_DELAY_MS)
+            }
             result.fold(
                 onSuccess = { servers ->
                     val updateMessage = servers
@@ -680,6 +717,17 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun useCachedRegionsWithoutAvailability(error: String) {
+        // A temporary HTTP hiccup must not discard a still-fresh verified
+        // snapshot. A real network-loss event always revokes it immediately.
+        if (error == "Не удалось проверить доступность регионов" &&
+            VpnRegionFetchPolicy.isFresh(
+                _uiState.value.regionsLastUpdatedAtMillis,
+                System.currentTimeMillis(),
+            )
+        ) {
+            _uiState.update { it.copy(locationsLoading = false, locationsError = "") }
+            return
+        }
         val previouslyShown = _uiState.value.locations
             .filter { it.id.toLongOrNull() != null }
             .map { it.copy(availability = VpnRegionAvailability.CHECKING) }
@@ -919,10 +967,13 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
 
     /** Background retry delegates pool selection to the capacity-aware worker. */
     fun onAutoReconnectClick() {
-        SkryonVpnAutoConnectScheduler.requestOnce(getApplication())
+        // Physical connectivity just returned. A boot attempt may already be
+        // awaiting WorkManager backoff after the TV's early Wi-Fi handshake.
+        SkryonVpnAutoConnectScheduler.requestOnNetworkReady(getApplication())
     }
 
     fun onConnectClick(startVpnService: (String) -> Boolean = { true }) {
+        if (_uiState.value.disconnectInProgress) return
         val currentState = _uiState.value.let { state ->
             state.copy(activationKey = state.activationKey.ifBlank { savedActivationCode().ifBlank { DEFAULT_ACCESS_KEY } })
         }
@@ -979,23 +1030,77 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
         )
 
         connectJob = viewModelScope.launch {
-            refreshDaemonStateIfUnknown()
-            // The UI can temporarily report Disconnected after an Activity
-            // recreation even when the other process still owns a working TUN.
-            // Attaching to its traffic verification must not acquire a second
-            // lease or stop/recreate the existing VPN.
-            if (shouldResumeExistingVpnTunnel(
-                    serviceAlive = SkryonVpnConnectionIntent.isVpnServiceAlive(),
-                    sessionPresent = !MmkvManager.decodeSettingsString(
-                        SKRYON_VPN_SESSION_ID_PREF, "",
-                    ).isNullOrBlank(),
-                    stopRequested = stopRequested,
-                )
+            val updateContext = getApplication<android.app.Application>()
+            com.v2ray.ang.update.AndroidUpdates.check(updateContext)
+            if (com.v2ray.ang.update.AndroidUpdates.blocked(updateContext)) {
+                setDisconnectedWithError("Требуется обновление Skryon.")
+                return@launch
+            }
+            val heartbeatBeforeQuery = SkryonVpnConnectionIntent.vpnServiceHeartbeatAt()
+            val coreResponse = refreshDaemonStateForConnect()
+            val sessionPresent = !MmkvManager.decodeSettingsString(
+                SKRYON_VPN_SESSION_ID_PREF, "",
+            ).isNullOrBlank()
+            val vpnTransport = tunnelVerifier.vpnTransportPresent()
+            // A package update can kill the core without calling onDestroy.
+            // A recent persisted heartbeat then survives for up to 20 seconds.
+            // If Android cannot confirm the TUN, allow a running daemon one
+            // heartbeat interval to prove it is still alive (no traffic needed).
+            var heartbeatAdvanced = SkryonVpnConnectionIntent.isVpnServiceAlive() &&
+                SkryonVpnConnectionIntent.vpnServiceHeartbeatAt() > heartbeatBeforeQuery
+            if (sessionPresent && !stopRequested && coreResponse == null &&
+                vpnTransport != true && !heartbeatAdvanced &&
+                SkryonVpnConnectionIntent.isVpnServiceAlive()
             ) {
+                repeat(12) {
+                    if (!heartbeatAdvanced && !stopRequested) {
+                        delay(500L)
+                        heartbeatAdvanced = SkryonVpnConnectionIntent.isVpnServiceAlive() &&
+                            SkryonVpnConnectionIntent.vpnServiceHeartbeatAt() > heartbeatBeforeQuery
+                    }
+                }
+            }
+            if (attempt != connectionAttempt ||
+                _uiState.value.connectionState != VpnConnectionState.Connecting
+            ) return@launch
+            // A positive state event during the observation window is fresh.
+            // A cached true value from before the query is not.
+            val confirmedCore = coreResponse ?: if (heartbeatAdvanced) true else null
+            val resume = shouldResumeExistingVpnTunnel(
+                serviceAlive = SkryonVpnConnectionIntent.isVpnServiceAlive(),
+                sessionPresent = sessionPresent,
+                stopRequested = stopRequested,
+                coreRespondedRunning = confirmedCore,
+                vpnTransportPresent = vpnTransport,
+                heartbeatAdvanced = heartbeatAdvanced,
+            )
+            VpnUiDebugLogger.log(
+                hypothesisId = "H-LIFECYCLE",
+                location = "VpnMainViewModel.kt:onConnectClick",
+                message = "existing tunnel resume decision",
+                runId = "vpn-connect",
+                data = JSONObject()
+                    .put("resume", resume)
+                    .put("heartbeatAdvanced", heartbeatAdvanced)
+                    .put("coreRespondedRunning", coreResponse == true)
+                    .put("vpnTransportPresent", vpnTransport == true)
+                    .put("sessionPresent", sessionPresent),
+            )
+            if (resume) {
                 daemonRunning = true
                 awaitingStartConfirmation = true
                 onDaemonStarted()
                 return@launch
+            }
+            // Never replace a visible tunnel solely because a liveness query
+            // failed; let the service settle rather than overwrite its lease.
+            if (sessionPresent && vpnTransport == true && coreResponse != false) {
+                setDisconnectedWithError("VPN ещё восстанавливается. Повторите подключение")
+                return@launch
+            }
+            // The old cached running flag cannot demand STOP of a dead core.
+            if (coreResponse != true && vpnTransport == false && !heartbeatAdvanced) {
+                daemonRunning = false
             }
 
             val accessVerification = EmeryBackendClient.fetchProfile(
@@ -1052,7 +1157,21 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
 
-            val result = connectSelectedLocation(currentState)
+            if (!stopStaleRuntimeBeforeProfileStart(attempt)) {
+                if (attempt == connectionAttempt) {
+                    setDisconnectedWithError("Не удалось остановить предыдущий VPN-сеанс")
+                }
+                return@launch
+            }
+            val result = EmeryVpnSync.connectionMutex.withLock {
+                if (attempt != connectionAttempt || !SkryonVpnConnectionIntent.isArmed()) {
+                    return@launch
+                }
+                releasePendingVpnSession(currentState.activationKey).fold(
+                    onSuccess = { connectSelectedLocation(currentState) },
+                    onFailure = { Result.failure(it) },
+                )
+            }
             result.fold(
                 onSuccess = { payload ->
                     // A random assignment is visible as the real server once
@@ -1064,18 +1183,6 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
                                 title = serverRegionTitle(payload.city, payload.serverId.toInt()),
                             )
                         state.copy(selectedLocation = location)
-                    }
-                    if (!stopStaleRuntimeBeforeProfileStart(attempt)) {
-                        releaseLeaseUnlessAutoRecovery()
-                        setDisconnectedWithError("Не удалось остановить предыдущий VPN-сеанс")
-                        VpnUiDebugLogger.log(
-                            hypothesisId = "H8",
-                            location = "VpnMainViewModel.kt:onConnectClick",
-                            message = "stale VPN runtime did not stop before profile start",
-                            runId = "vpn-connect",
-                            data = JSONObject().put("attempt", attempt),
-                        )
-                        return@fold
                     }
                     if (attempt != connectionAttempt || _uiState.value.connectionState != VpnConnectionState.Connecting) {
                         releaseLeaseUnlessAutoRecovery()
@@ -1230,8 +1337,7 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onDisconnectClick(stopVpnService: () -> Unit = {}) {
-        // Persist the user's OFF decision BEFORE stopping the service, so
-        // network/boot observers cannot race in and restart it.
+        if (_uiState.value.disconnectInProgress) return
         SkryonVpnConnectionIntent.markUserDisconnected()
         SkryonVpnAutoConnectScheduler.cancel(getApplication())
         autoReconnectJob?.cancel()
@@ -1239,42 +1345,49 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
         preserveConnectionFailure = false
         awaitingStartConfirmation = false
         stopRequested = true
-        connectJob?.cancel()
+        val previousConnect = connectJob
+        previousConnect?.cancel()
         timerJob?.cancel()
         trafficVerificationJob?.cancel()
         serviceStateRecheckJob?.cancel()
 
-        VpnUiDebugLogger.log(
-            hypothesisId = "H2",
-            location = "VpnMainViewModel.kt:onDisconnectClick",
-            message = "disconnect requested",
-            runId = "vpn-lifecycle",
-            data = JSONObject().put("state", _uiState.value.connectionState.name).put("runtimeRunning", daemonRunning == true),
-        )
+        val waiter = CompletableDeferred<Boolean>()
+        stopWaiter = waiter
+        _uiState.update { it.copy(disconnectInProgress = true, locationsError = "") }
         stopVpnService()
-        releaseCurrentVpnSession()
-        AgentDebugNdjsonLogger.log(
-            hypothesisId = "H2",
-            location = "VpnMainViewModel.kt:onDisconnectClick",
-            message = "premium_disconnect_clicked",
-            runId = "dynamic-server-list",
-            data = JSONObject().put("prevState", _uiState.value.connectionState.name),
-        )
-        _uiState.update { state ->
-            state.copy(
-                activationKey = state.activationKey.ifBlank { savedActivationCode().ifBlank { DEFAULT_ACCESS_KEY } },
-                connectionState = VpnConnectionState.Disconnected,
-                elapsedSeconds = 0L,
-                locationsError = "",
-            )
+        // The daemon may still be starting and have no broadcast receiver.
+        // Its onDestroy owns cleanup even in that case.
+        val app = getApplication<Application>()
+        val stoppingService = app.stopService(Intent(app, com.v2ray.ang.service.V2RayVpnService::class.java))
+        viewModelScope.launch {
+            val stopped = withTimeoutOrNull(STALE_RUNTIME_STOP_TIMEOUT_MS) {
+                while (!waiter.isCompleted && (stoppingService || daemonRunning == true ||
+                        SkryonVpnConnectionIntent.isVpnServiceAlive() || tunnelVerifier.vpnTransportPresent() != false)
+                ) {
+                    if (tunnelVerifier.vpnTransportPresent() == false &&
+                        !SkryonVpnConnectionIntent.isVpnServiceAlive() && !isVpnDaemonResponsive()
+                    ) break
+                    delay(200L)
+                }
+                true
+            } == true
+            if (stopWaiter === waiter) stopWaiter = null
+            if (!stopped) {
+                _uiState.update {
+                    it.copy(disconnectInProgress = false, locationsError = "Не удалось остановить предыдущий VPN-сеанс")
+                }
+                return@launch
+            }
+            daemonRunning = false
+            _uiState.update {
+                it.copy(connectionState = VpnConnectionState.Disconnected, elapsedSeconds = 0L)
+            }
+            previousConnect?.join()
+            releaseCurrentVpnSession()
+            _uiState.update { it.copy(disconnectInProgress = false) }
         }
-        VpnUiDebugLogger.log(
-            hypothesisId = "H3",
-            location = "VpnMainViewModel.kt:onDisconnectClick",
-            message = "state moved to disconnected",
-            data = JSONObject(),
-        )
     }
+
 
     private fun startTimer() {
         if (timerJob?.isActive == true) return

@@ -27,6 +27,7 @@ import kotlin.math.min
 
 object NotificationManager {
     private const val NOTIFICATION_ID = 1
+    private const val STANDARD_VPN_CHANNEL_ID = "skryon_vpn_active"
     private const val NOTIFICATION_PENDING_INTENT_CONTENT = 0
     private const val NOTIFICATION_PENDING_INTENT_STOP_V2RAY = 1
     private const val NOTIFICATION_PENDING_INTENT_RESTART_V2RAY = 2
@@ -130,8 +131,8 @@ object NotificationManager {
 
         mBuilder = NotificationCompat.Builder(service, channelId)
             .setSmallIcon(R.drawable.ic_stat_name)
-            .setContentTitle(currentConfig?.remarks)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setContentTitle(currentConfig?.remarks?.takeIf { it.isNotBlank() } ?: service.getString(R.string.app_name))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setShowWhen(false)
             .setOnlyAlertOnce(true)
@@ -150,6 +151,33 @@ object NotificationManager {
         //mBuilder?.setDefaults(NotificationCompat.FLAG_ONLY_ALERT_ONCE)
 
         service.startForeground(NOTIFICATION_ID, mBuilder?.build())
+    }
+
+    /** Visible foreground state while a system-started VPN waits for authorization.
+     * No tunnel or connected status is advertised before the backend confirms access. */
+    fun showRecoveryNotification(restoring: Boolean = true) {
+        val service = getService() ?: error("VPN service unavailable")
+        val channel = "skryon_vpn_recovery"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = service.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(
+                NotificationChannel(channel, "Skryon VPN recovery", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val open = PendingIntent.getActivity(
+            service, 101, Intent(service, com.v2ray.ang.ui.premium.PremiumActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification = NotificationCompat.Builder(service, channel)
+            .setSmallIcon(R.drawable.ic_stat_name)
+            .setContentTitle("Skryon VPN")
+            .setContentText(service.getString(if (restoring) R.string.vpn_recovery_notification else R.string.vpn_starting_notification))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(open)
+            .build()
+        service.startForeground(NOTIFICATION_ID, notification)
     }
 
     /**
@@ -183,16 +211,22 @@ object NotificationManager {
      */
     @RequiresApi(Build.VERSION_CODES.O)
     private fun createNotificationChannel(): String {
-        val channelId = AppConfig.RAY_NG_CHANNEL_ID
-        val channelName = AppConfig.RAY_NG_CHANNEL_NAME
-        val chan = NotificationChannel(
-            channelId,
-            channelName, NotificationManager.IMPORTANCE_HIGH
-        )
-        chan.lightColor = Color.DKGRAY
-        chan.importance = NotificationManager.IMPORTANCE_NONE
-        chan.lockscreenVisibility = Notification.VISIBILITY_PRIVATE
-        getNotificationManager()?.createNotificationChannel(chan)
+        val manager = getNotificationManager() ?: error("Notification manager unavailable")
+        val previous = manager.getNotificationChannel(AppConfig.RAY_NG_CHANNEL_ID)
+        // Android does not allow an app to raise an existing channel's
+        // importance. Migrate only the old app-created NONE default when
+        // Android can confirm the user has not selected that importance.
+        // On older systems preserve the existing user setting.
+        val channelId = if (previous == null ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                previous.importance == NotificationManager.IMPORTANCE_NONE &&
+                !previous.hasUserSetImportance())
+        ) STANDARD_VPN_CHANNEL_ID else AppConfig.RAY_NG_CHANNEL_ID
+        if (manager.getNotificationChannel(channelId) == null) {
+            val channel = NotificationChannel(channelId, "Skryon VPN", NotificationManager.IMPORTANCE_LOW)
+            channel.lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            manager.createNotificationChannel(channel)
+        }
         return channelId
     }
 

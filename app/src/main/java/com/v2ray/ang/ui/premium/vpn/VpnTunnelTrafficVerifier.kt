@@ -76,7 +76,7 @@ internal class VpnTunnelTrafficVerifier(context: Context) {
 
             val result = probeSkryonEndpoints(
                 attempt = attempt,
-                probe = ::probeThroughLocalSocks,
+                probe = { url, number, stage -> probeThroughLocalSocks(url, number, stage) },
                 onProbe = onProbe,
             )
             if (result.ok) return@withContext result
@@ -86,6 +86,32 @@ internal class VpnTunnelTrafficVerifier(context: Context) {
         }
         last
     }
+
+    /** Background checks use the existing SOCKS path, without recreating the TUN.
+     * A failure of just one origin is not evidence that the tunnel is broken.
+     */
+    suspend fun backgroundRound(): Pair<VpnTunnelProbe, VpnTunnelProbe> = withContext(Dispatchers.IO) {
+        val primary = probeThroughLocalSocks(SKRYON_PROBE_URLS[0], 1, "background_primary", 5_000, 7_000)
+        val skryon = if (primary.reason in setOf("http_404", "http_405")) {
+            probeThroughLocalSocks(SKRYON_PROBE_URLS[1], 1, "background_fallback", 5_000, 7_000)
+        } else {
+            primary
+        }
+        val independent = probeThroughLocalSocks(
+            "https://www.google.com/generate_204", 1, "background_independent", 5_000, 7_000,
+        )
+        skryon to independent
+    }
+
+    // Unlike the traffic probe, this checks for a TUN even without internet.
+    // null means Android did not provide a reliable answer, not that it died.
+    fun vpnTransportPresent(): Boolean? = runCatching {
+        val manager = connectivityManager ?: return@runCatching null
+        manager.allNetworks.any { network ->
+            manager.getNetworkCapabilities(network)
+                ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }.getOrNull()
 
     private fun findVpnNetwork(manager: ConnectivityManager): Network? {
         return manager.allNetworks.firstOrNull { network ->
@@ -116,7 +142,13 @@ internal class VpnTunnelTrafficVerifier(context: Context) {
         }
     }
 
-    private fun probeThroughLocalSocks(url: String, attempt: Int, stage: String): VpnTunnelProbe {
+    private fun probeThroughLocalSocks(
+        url: String,
+        attempt: Int,
+        stage: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): VpnTunnelProbe {
         val proxy = Proxy(
             Proxy.Type.SOCKS,
             InetSocketAddress(AppConfig.LOOPBACK, SettingsManager.getSocksPort()),
@@ -131,8 +163,8 @@ internal class VpnTunnelTrafficVerifier(context: Context) {
         }
 
         return try {
-            connection.connectTimeout = CONNECT_TIMEOUT_MS
-            connection.readTimeout = READ_TIMEOUT_MS
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = readTimeoutMs
             connection.requestMethod = "GET"
             connection.instanceFollowRedirects = false
             connection.useCaches = false
@@ -152,6 +184,8 @@ internal class VpnTunnelTrafficVerifier(context: Context) {
             }
         } catch (error: CancellationException) {
             throw error
+        } catch (error: java.net.UnknownHostException) {
+            VpnTunnelProbe(false, attempt, stage, "dns_failed")
         } catch (error: Exception) {
             VpnTunnelProbe(false, attempt, stage, "request_failed:${safeReason(error)}")
         } finally {

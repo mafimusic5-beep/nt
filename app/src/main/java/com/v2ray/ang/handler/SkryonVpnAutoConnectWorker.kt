@@ -19,7 +19,6 @@ import com.v2ray.ang.AppConfig
 import com.v2ray.ang.network.EmeryBackendClient
 import com.v2ray.ang.ui.premium.SKRYON_VPN_SESSION_ID_PREF
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.sync.Mutex
 
 /**
  * Periodic fallback is intentionally coarse (Android's minimum is 15 min).
@@ -68,6 +67,9 @@ internal fun isRetryableSkryonReconnectFailure(reason: String?): Boolean {
 
 internal object SkryonVpnAutoConnectScheduler {
     private const val ONE_TIME_WORK = "skryon_vpn_auto_connect_once"
+    // Separate queue for a newly usable network. The boot worker may still
+    // be in WorkManager's retry backoff after Wi-Fi came up without DNS.
+    private const val NETWORK_READY_WORK = "skryon_vpn_auto_connect_network_ready"
     private const val PERIODIC_WORK = "skryon_vpn_auto_connect_periodic"
 
     fun ensureScheduled(context: Context) {
@@ -87,12 +89,29 @@ internal object SkryonVpnAutoConnectScheduler {
 
     fun requestOnce(context: Context) {
         if (!SkryonVpnConnectionIntent.isArmed() || !MmkvManager.decodeStartOnBoot()) return
+        if (SkryonVpnConnectionIntent.isVpnServiceAlive()) return
         val request = OneTimeWorkRequestBuilder<SkryonVpnAutoConnectWorker>()
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            // Some TVs advertise CONNECTED before DNS/TLS is usable. Avoid
+            // exponentially backing off to minutes after an early failure.
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
             .build()
         WorkManager.getInstance(context.applicationContext)
             .enqueueUniqueWork(ONE_TIME_WORK, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /** Called only when Android confirms a usable physical network. */
+    fun requestOnNetworkReady(context: Context) {
+        if (!SkryonVpnConnectionIntent.isArmed() || !MmkvManager.decodeStartOnBoot()) return
+        if (SkryonVpnConnectionIntent.isVpnServiceAlive()) return
+        val request = OneTimeWorkRequestBuilder<SkryonVpnAutoConnectWorker>()
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
+            .build()
+        // Do not REPLACE an in-flight signed lease/acquire. A second queue is
+        // fast even if the original boot worker is already in retry backoff.
+        WorkManager.getInstance(context.applicationContext)
+            .enqueueUniqueWork(NETWORK_READY_WORK, ExistingWorkPolicy.KEEP, request)
     }
 
     /**
@@ -115,6 +134,7 @@ internal object SkryonVpnAutoConnectScheduler {
     fun cancel(context: Context) {
         WorkManager.getInstance(context.applicationContext).apply {
             cancelUniqueWork(ONE_TIME_WORK)
+            cancelUniqueWork(NETWORK_READY_WORK)
             cancelUniqueWork(PERIODIC_WORK)
         }
     }
@@ -124,17 +144,12 @@ internal class SkryonVpnAutoConnectWorker(
     context: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(context, params) {
-    private companion object {
-        // Periodic and one-time workers run concurrently in the same app process.
-        private val connectMutex = Mutex()
-    }
-
     override suspend fun doWork(): Result {
-        connectMutex.lock()
+        EmeryVpnSync.connectionMutex.lock()
         return try {
             reconnectIfRequested()
         } finally {
-            connectMutex.unlock()
+            EmeryVpnSync.connectionMutex.unlock()
         }
     }
 
@@ -170,6 +185,8 @@ internal class SkryonVpnAutoConnectWorker(
         // disallowed VPN app's own network from ConnectivityManager; its
         // short-lived daemon pulse prevents a false "stale session" cleanup.
         if (SkryonVpnConnectionIntent.isVpnServiceAlive()) return Result.success()
+        com.v2ray.ang.update.AndroidUpdates.check(applicationContext)
+        if (com.v2ray.ang.update.AndroidUpdates.blocked(applicationContext)) return Result.success()
         val networkPresent = vpnNetworkPresent() ?: return Result.retry()
         if (networkPresent) {
             // The VPN service owns its current session even when its Xray
@@ -223,11 +240,14 @@ internal class SkryonVpnAutoConnectWorker(
         val confirmed = EmeryBackendClient.fetchProfile(
             accessKey = profile.accessKey,
             requireDeviceInventory = true,
+            fastRecovery = true,
         ).getOrElse { error ->
             Log.w(AppConfig.TAG, "Auto-connect device check failed: ${error.message}")
             return if (isRetryableSkryonReconnectFailure(error.message)) Result.retry() else Result.success()
         }
-        if (!SkryonVpnConnectionIntent.shouldRetry(true, V2RayServiceManager.isRunning())) {
+        if (!SkryonVpnConnectionIntent.isConnectionAttemptCurrent(startedAt) ||
+            !SkryonVpnConnectionIntent.shouldRetry(true, V2RayServiceManager.isRunning())
+        ) {
             return Result.success()
         }
         if (!confirmed.vpnEnabled) {
@@ -248,13 +268,16 @@ internal class SkryonVpnAutoConnectWorker(
                 .map { it.id }
         }
         val nextPoolId = chooseRegionPoolId(pinnedId, availableIds) ?: return Result.retry()
+        if (!SkryonVpnConnectionIntent.isConnectionAttemptCurrent(startedAt)) return Result.success()
         val connection = EmeryVpnSync.connectToServer(confirmed.accessKey, nextPoolId)
             .getOrElse { error ->
                 Log.w(AppConfig.TAG, "Auto-connect pool acquire failed: ${error.message}")
                 return if (isRetryableSkryonReconnectFailure(error.message)) Result.retry() else Result.success()
             }
 
-        if (!SkryonVpnConnectionIntent.shouldRetry(true, V2RayServiceManager.isRunning())) {
+        if (!SkryonVpnConnectionIntent.isConnectionAttemptCurrent(startedAt) ||
+            !SkryonVpnConnectionIntent.shouldRetry(true, V2RayServiceManager.isRunning())
+        ) {
             EmeryBackendClient.releaseVpnSession(confirmed.accessKey, connection.sessionId)
             if (MmkvManager.decodeSettingsString(SKRYON_VPN_SESSION_ID_PREF, "") == connection.sessionId) {
                 MmkvManager.encodeSettings(SKRYON_VPN_SESSION_ID_PREF, "")
