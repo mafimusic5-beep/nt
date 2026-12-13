@@ -138,3 +138,63 @@ jobs:
         run: ./gradlew :app:assemblePlaystoreDebug :app:assemblePlaystoreDebugAndroidTest --no-daemon --stacktrace
       - name: Run Playstore debug unit tests
         run: ./gradlew :app:testPlaystoreDebugUnitTest --no-daemon --stacktrace
+      - name: Verify update signatures and background TUN on Android and TV
+        timeout-minutes: 22
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/skryon-acceptance-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          serial=emulator-5556
+          emulator_pid=
+          cleanup_avd() {
+            if [[ -n "$emulator_pid" ]]; then
+              adb -s "$serial" logcat -d -s SkryonTvTest:I || true
+              adb -s "$serial" emu kill || true
+              kill "$emulator_pid" 2>/dev/null || true
+              wait "$emulator_pid" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_avd EXIT
+          for image_type in google_apis android-tv; do
+            image="system-images;android-36;$image_type;x86_64"
+            sdkmanager --install "$image"
+            printf 'no\n' | avdmanager create avd --force --name skryon-ci --package "$image"
+            emulator -avd skryon-ci -port 5556 -no-window -no-audio -no-snapshot \
+              -memory 2048 -gpu swiftshader -accel on > "$RUNNER_TEMP/skryon-emulator.log" 2>&1 &
+            emulator_pid=$!
+            booted=false
+            for attempt in {1..120}; do
+              if ! kill -0 "$emulator_pid" 2>/dev/null; then break; fi
+              if [[ "$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+                booted=true
+                break
+              fi
+              sleep 2
+            done
+            if [[ "$booted" != true ]]; then
+              tail -n 60 "$RUNNER_TEMP/skryon-emulator.log"
+              exit 1
+            fi
+            if [[ "$image_type" == android-tv ]]; then
+              adb -s "$serial" shell pm has-feature android.software.leanback | tr -d '\r' | grep -Fx true
+            fi
+            adb -s "$serial" install app/build/outputs/apk/playstore/debug/app-playstore-universal-debug.apk
+            adb -s "$serial" install app/build/outputs/apk/androidTest/playstore/debug/app-playstore-debug-androidTest.apk
+            adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.update.SignedChannelTest \
+              com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-signed-tests.log"
+            grep -F 'OK (3 tests)' "$RUNNER_TEMP/skryon-signed-tests.log"
+            # Consent for the disposable test guest only.
+            adb -s "$serial" shell appops set com.skryon.shield ACTIVATE_VPN allow
+            adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
+              -e tvStreamFixture 1 -e soakSeconds 120 com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
+              | tee "$RUNNER_TEMP/skryon-tun-tests.log"
+            grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-tun-tests.log"
+            cleanup_avd
+            emulator_pid=
+            avdmanager delete avd --name skryon-ci
+          done
