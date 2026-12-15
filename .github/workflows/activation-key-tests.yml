@@ -156,7 +156,8 @@ jobs:
           command -v sdkmanager avdmanager adb emulator
           export ANDROID_AVD_HOME="$RUNNER_TEMP/skryon-acceptance-avds"
           mkdir -p "$ANDROID_AVD_HOME"
-          serial=emulator-5556
+          adb start-server
+          test -s "$HOME/.android/adbkey.pub"
           emulator_pid=
           cleanup_avd() {
             if [[ -n "$emulator_pid" ]]; then
@@ -170,15 +171,19 @@ jobs:
           for image_type in google_apis android-tv; do
             image="system-images;android-36;$image_type;x86_64"
             sdkmanager --install "$image"
-            printf 'no\n' | avdmanager create avd --force --name skryon-ci --package "$image"
-            echo "Starting acceptance emulator for $image_type"
+            avd_name="skryon-ci-$image_type"
+            port=5556
+            if [[ "$image_type" == android-tv ]]; then port=5558; fi
+            serial="emulator-$port"
+            printf 'no\n' | avdmanager create avd --force --name "$avd_name" --package "$image"
+            echo "Starting acceptance emulator for $image_type on $serial"
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
             emulator -accel-check
             emulator_args=()
             if [[ "$image_type" == android-tv ]]; then
               emulator_args=(-qemu -qmp tcp:127.0.0.1:45570,server=on,wait=off)
             fi
-            emulator -avd skryon-ci -port 5556 -no-window -no-audio -no-snapshot \
+            emulator -avd "$avd_name" -port "$port" -no-window -no-audio -no-snapshot \
               -memory 2048 -gpu swiftshader -accel on "${emulator_args[@]}" > "$RUNNER_TEMP/skryon-emulator.log" 2>&1 &
             emulator_pid=$!
             booted=false
@@ -220,5 +225,5 @@ jobs:
             fi
             cleanup_avd
             emulator_pid=
-            avdmanager delete avd --name skryon-ci
+            avdmanager delete avd --name "$avd_name"
           done
