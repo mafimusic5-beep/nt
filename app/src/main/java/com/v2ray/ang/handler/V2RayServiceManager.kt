@@ -120,6 +120,16 @@ object V2RayServiceManager {
             context.toast(R.string.app_tile_first_use)
             return false
         }
+        if (SettingsManager.isVpnMode() && EmeryAccessManager.loadProfile() != null &&
+            MmkvManager.decodeStartOnBoot() && !com.v2ray.ang.update.AndroidUpdates.blocked(context)
+        ) {
+            // An explicit toggle ON after OFF uses the signed worker rather
+            // than launching an imported profile with an unchecked lease.
+            SkryonVpnConnectionIntent.armForAutoStart()
+            SkryonVpnAutoConnectScheduler.ensureScheduled(context)
+            SkryonVpnAutoConnectScheduler.requestOnce(context)
+            return true
+        }
         val started = startContextService(context)
         if (!started) {
             updateVpnState(VpnRuntimeState.ERROR, "start_context_service_failed")
@@ -162,14 +172,23 @@ object V2RayServiceManager {
         return startContextService(context, explicitUserStart = guid != null)
     }
 
-    /**
-     * Stops the V2Ray service.
-     * @param context The context from which the service is stopped.
-     */
+    /** Explicit OFF from a user control such as the tile, widget or Tasker. */
     fun stopVService(context: Context) {
-        //context.toast(R.string.toast_services_stop)
-        updateVpnState(VpnRuntimeState.DISCONNECTING, "stop_requested_by_ui")
+        recordUserDisconnect(context)
+        stopVServiceRuntime(context)
+    }
+
+    /** Stop the daemon while keeping the caller's existing connection intent. */
+    fun stopVServiceRuntime(context: Context) {
+        updateVpnState(VpnRuntimeState.DISCONNECTING, "stop_requested")
         MessageUtil.sendMsg2Service(context, AppConfig.MSG_STATE_STOP, "")
+    }
+
+    private fun recordUserDisconnect(context: Context) {
+        SkryonVpnConnectionIntent.markUserDisconnected()
+        runCatching { SkryonVpnAutoConnectScheduler.cancel(context) }.onFailure {
+            Log.w(AppConfig.TAG, "StartCore-Manager: Failed to cancel queued VPN recovery", it)
+        }
     }
 
     /**
@@ -676,7 +695,7 @@ object V2RayServiceManager {
          */
         override fun onReceive(ctx: Context?, intent: Intent?) {
             val serviceControl = serviceControl?.get() ?: return
-            when (intent?.getIntExtra("key", 0)) {
+            when (val key = intent?.getIntExtra("key", 0)) {
                 AppConfig.MSG_REGISTER_CLIENT -> {
                     if (isLocalCoreRunning()) {
                         updateVpnState(VpnRuntimeState.CONNECTED, "register_client_core_running")
@@ -695,7 +714,10 @@ object V2RayServiceManager {
                     updateVpnState(VpnRuntimeState.CONNECTING, "msg_state_start")
                 }
 
-                AppConfig.MSG_STATE_STOP -> {
+                AppConfig.MSG_STATE_STOP, AppConfig.MSG_STATE_USER_DISCONNECT -> {
+                    if (key == AppConfig.MSG_STATE_USER_DISCONNECT) {
+                        recordUserDisconnect(serviceControl.getService())
+                    }
                     Log.i(AppConfig.TAG, "StartCore-Manager: Stop service")
                     updateVpnState(VpnRuntimeState.DISCONNECTING, "msg_state_stop")
                     serviceControl.stopService()

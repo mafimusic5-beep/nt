@@ -563,7 +563,7 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
         }
 
         if (savedConfig.isNotBlank() && daemonRunning == true) {
-            V2RayServiceManager.stopVService(getApplication())
+            V2RayServiceManager.stopVServiceRuntime(getApplication())
         }
         MmkvManager.removeServerViaSubid(AppConfig.EMERY_BACKEND_SUBSCRIPTION_ID)
 
@@ -595,7 +595,7 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
 
     private fun removeSyncedSkryonConfig(message: String) {
         if (daemonRunning == true) {
-            V2RayServiceManager.stopVService(getApplication())
+            V2RayServiceManager.stopVServiceRuntime(getApplication())
         }
         clearActivatedSkryonConfig()
         timerJob?.cancel()
@@ -1270,7 +1270,7 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
             runId = "vpn-connect",
             data = JSONObject().put("attempt", attempt).put("runtimeRunning", true),
         )
-        V2RayServiceManager.stopVService(getApplication())
+        V2RayServiceManager.stopVServiceRuntime(getApplication())
         val stopped = withTimeoutOrNull(STALE_RUNTIME_STOP_TIMEOUT_MS) {
             waiter.await()
         } == true

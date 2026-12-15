@@ -20,6 +20,7 @@ import com.v2ray.ang.handler.MmkvManager
 import com.v2ray.ang.handler.SettingsManager
 import com.v2ray.ang.handler.SkryonVpnConnectionIntent
 import com.v2ray.ang.handler.V2RayServiceManager
+import com.v2ray.ang.util.MessageUtil
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -63,6 +64,8 @@ class TvTunnelStabilityTest {
         assertTrue("The fixture requires a fresh profile store", MmkvManager.getSelectServer().isNullOrEmpty())
         assertNull("Grant VPN consent on the isolated fixture before running it", VpnService.prepare(app))
         val arguments = InstrumentationRegistry.getArguments()
+        val stopControl = arguments.getString("stopControl")
+        require(stopControl == null || stopControl in setOf("notification", "manager", "runtime"))
         val soakSeconds = arguments.getString("soakSeconds")?.toInt()
         require(soakSeconds == null || soakSeconds in 60..86_400)
         val mode = arguments.getString("outageMode", "endpoint")
@@ -119,6 +122,24 @@ class TvTunnelStabilityTest {
             assertTrue("physical link initially available", physicalNetwork())
             waitFor("UI observes daemon") { vm.uiState.value.connectionState == VpnConnectionState.Connecting }
             receiveStream()
+            if (stopControl != null) {
+                val explicitOff = stopControl != "runtime"
+                when (stopControl) {
+                    "notification" -> MessageUtil.sendMsg2Service(app, AppConfig.MSG_STATE_USER_DISCONNECT, "")
+                    "manager" -> V2RayServiceManager.stopVService(app)
+                    "runtime" -> V2RayServiceManager.stopVServiceRuntime(app)
+                }
+                waitFor("$stopControl closes the VPN interface") { tunnel() == null }
+                assertEquals("$stopControl must preserve the correct user intent", !explicitOff, SkryonVpnConnectionIntent.isArmed())
+                assertEquals(
+                    "$stopControl must preserve the correct recovery decision",
+                    !explicitOff,
+                    SkryonVpnConnectionIntent.shouldRetry(networkAvailable = true, vpnAlreadyRunning = false),
+                )
+                assertTrue("The user's auto-connect setting remains enabled", MmkvManager.decodeStartOnBoot())
+                Log.i("SkryonTvTest", "STOP_CONTROL $stopControl explicitOff=$explicitOff tunClosed=true")
+                return
+            }
             Log.i("SkryonTvTest", "Initial 2 MiB verified through TUN $initialTunnel")
             if (soakSeconds != null) {
                 // Leave only the foreground VPN service running. Each sample

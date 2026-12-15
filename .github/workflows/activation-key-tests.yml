@@ -209,6 +209,12 @@ jobs:
               -e tvStreamFixture 1 -e soakSeconds 120 com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
               | tee "$RUNNER_TEMP/skryon-tun-tests.log"
             grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-tun-tests.log"
+            for stop_control in notification manager runtime; do
+              timeout 90s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
+                -e tvStreamFixture 1 -e stopControl "$stop_control" com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
+                | tee "$RUNNER_TEMP/skryon-stop-tests.log"
+              grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-stop-tests.log"
+            done
             if [[ "$image_type" == android-tv ]]; then
               timeout 9m python3 tools/android-qa/verify_tv_ethernet_recovery.py --serial "$serial" --qmp-port 45570
             fi

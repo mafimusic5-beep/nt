@@ -151,7 +151,7 @@ class PremiumActivity : ComponentActivity() {
                         V2RayServiceManager.startVService(this, guid)
                     },
                     stopVpnService = {
-                        V2RayServiceManager.stopVService(this)
+                        V2RayServiceManager.stopVServiceRuntime(this)
                     },
                 )
             }
