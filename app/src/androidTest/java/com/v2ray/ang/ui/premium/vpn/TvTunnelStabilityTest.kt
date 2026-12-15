@@ -73,6 +73,10 @@ class TvTunnelStabilityTest {
         assertNull("Grant VPN consent on the isolated fixture before running it", VpnService.prepare(app))
         val arguments = InstrumentationRegistry.getArguments()
         val networkFixture = arguments.getString("networkFixture")
+        val addressFixture = arguments.getString("addressFixture")
+        val ipv6AuditHost = arguments.getString("ipv6AuditHost")
+        require(addressFixture == null || (networkFixture != null &&
+            addressFixture in setOf("phone", "tv") && ipv6AuditHost?.matches(Regex("[0-9a-f:]+")) == true))
         require(networkFixture == null || networkFixture in setOf("capture", "handoff"))
         val stopControl = arguments.getString("stopControl")
         require(stopControl == null || stopControl in setOf("notification", "manager", "runtime"))
@@ -97,6 +101,8 @@ class TvTunnelStabilityTest {
         val apiPort = arguments.getString("fixtureApiPort")?.toIntOrNull()
         require(networkFixture == null || listOf(hostPort, auditPort, apiPort).all { it != null && it in 1024..65535 })
         val previousBypassLan = MmkvManager.decodeSettingsString(AppConfig.PREF_VPN_BYPASS_LAN)
+        val previousVpnDns = MmkvManager.decodeSettingsString(AppConfig.PREF_VPN_DNS)
+        val previousIpv6 = MmkvManager.decodeSettingsBool(AppConfig.PREF_PREFER_IPV6)
         val payload = ByteArray(2 * 1024 * 1024) { (it % 251).toByte() }
         val listener = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val source = thread(isDaemon = true, name = "tv-stream-fixture") {
@@ -158,6 +164,11 @@ class TvTunnelStabilityTest {
         fun probeCapturedTraffic(protocol: String, marker: String, port: Int): String =
             shell("sh /data/local/tmp/skryon-probe-capture.sh $protocol $marker $port")
 
+        fun addressProbe(protocol: String, phase: String): String {
+            val marker = "$phase-$protocol-$addressFixture"
+            return shell("sh /data/local/tmp/skryon-probe-capture.sh $protocol $marker 18104 $ipv6AuditHost")
+        }
+
         fun auditCapturedTraffic(port: Int) {
             // The app UID is deliberately excluded by the service. Prove that
             // both listeners are reachable before testing a tunneled shell UID.
@@ -192,6 +203,13 @@ class TvTunnelStabilityTest {
                     activePhysicalTransport(NetworkCapabilities.TRANSPORT_WIFI)
                 }
             }
+            if (addressFixture != null) {
+                // The guest's virtual resolver forwards to the isolated DNS audit on the runner.
+                MmkvManager.encodeSettings(AppConfig.PREF_VPN_DNS, "10.0.2.3")
+                MmkvManager.encodeSettings(AppConfig.PREF_PREFER_IPV6, true)
+                Log.i("SkryonTvTest", "DNS_UNDERLAY $addressFixture ${addressProbe("dns", "before").lineSequence().firstOrNull()}")
+                Log.i("SkryonTvTest", "IPV6_UNDERLAY $addressFixture ${addressProbe("ipv6", "before")}")
+            }
             MmkvManager.encodeStartOnBoot(true)
             SkryonVpnConnectionIntent.markUserConnected()
             instrumentation.runOnMainSync {
@@ -210,6 +228,10 @@ class TvTunnelStabilityTest {
                 try {
                     assertEquals("Test endpoint is unavailable inside TUN", 0, readStream().size)
                     auditCapturedTraffic(port)
+                    if (addressFixture != null) {
+                        assertFalse("System DNS escaped the VPN", addressProbe("dns", "blocked").contains("198.18.0.53"))
+                        assertFalse("IPv6 escaped the VPN", addressProbe("ipv6", "blocked").contains("ACK:blocked-ipv6-$addressFixture"))
+                    }
                     assertEquals("Capture was lost during endpoint failure", initialTunnel, tunnel())
                 } finally {
                     setFixtureStream(fixturePort, true)
@@ -247,6 +269,14 @@ class TvTunnelStabilityTest {
                 val directUdp = "direct-udp-$networkFixture"
                 assertEquals("Direct TCP control after manual OFF", "ACK:$directTcp", probeCapturedTraffic("tcp", directTcp, port))
                 assertEquals("Direct UDP control after manual OFF", "ACK:$directUdp", probeCapturedTraffic("udp", directUdp, port))
+                if (addressFixture != null) {
+                    val dns = addressProbe("dns", "after")
+                    val ipv6 = addressProbe("ipv6", "after")
+                    Log.i("SkryonTvTest", "DNS_AFTER_OFF $addressFixture ${dns.lineSequence().firstOrNull()}")
+                    Log.i("SkryonTvTest", "IPV6_AFTER_OFF $addressFixture $ipv6")
+                    assertTrue("The system resolver must work after OFF", dns.contains("198.18.0.53"))
+                    assertEquals("IPv6 must work after OFF", "ACK:after-ipv6-$addressFixture", ipv6)
+                }
                 Log.i("SkryonTvTest", "CAPTURE_AUDIT $networkFixture completed")
                 return
             }
@@ -356,6 +386,10 @@ class TvTunnelStabilityTest {
             if (mode == "physical" || networkFixture == "handoff") restorePhysicalNetwork()
             if (networkFixture != null) {
                 MmkvManager.encodeSettings(AppConfig.PREF_VPN_BYPASS_LAN, previousBypassLan ?: "1")
+            }
+            if (addressFixture != null) {
+                MmkvManager.encodeSettings(AppConfig.PREF_VPN_DNS, previousVpnDns ?: AppConfig.DNS_VPN)
+                MmkvManager.encodeSettings(AppConfig.PREF_PREFER_IPV6, previousIpv6)
             }
             SkryonVpnConnectionIntent.markUserDisconnected()
             V2RayServiceManager.stopVService(app)

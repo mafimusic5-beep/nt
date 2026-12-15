@@ -3,7 +3,9 @@
 import os
 import secrets
 from pathlib import Path
+import socket
 import socketserver
+import struct
 import sqlite3
 import sys
 import tempfile
@@ -38,6 +40,48 @@ class AuditUDP(socketserver.BaseRequestHandler):
         marker = packet.decode("ascii", errors="replace").strip()
         print(f"UDP_MARKER {marker}", flush=True)
         sock.sendto(f"ACK:{marker}".encode(), self.client_address)
+
+
+class IPv6Audit(socketserver.ThreadingTCPServer):
+    address_family = socket.AF_INET6
+
+
+class DNSAudit(socketserver.BaseRequestHandler):
+    def handle(self):
+        packet, listener = self.request
+        if len(packet) < 17 or packet[4:6] != b"\x00\x01":
+            return
+        labels = []
+        index = 12
+        while index < len(packet) and packet[index]:
+            size = packet[index]
+            if size > 63 or index + size >= len(packet):
+                return
+            labels.append(packet[index + 1:index + 1 + size].lower())
+            index += size + 1
+        if index + 5 > len(packet):
+            return
+        name = b".".join(labels)
+        if not name.endswith(b".skryon-qa.test"):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream:
+                upstream.settimeout(2)
+                upstream.connect((os.environ["SKRYON_QA_UPSTREAM_DNS"], 53))
+                upstream.send(packet)
+                try:
+                    listener.sendto(upstream.recv(65535), self.client_address)
+                except TimeoutError:
+                    pass
+            return
+        marker = name.removesuffix(b".skryon-qa.test").decode("ascii", errors="replace")
+        qtype, qclass = struct.unpack_from("!HH", packet, index + 1)
+        print(f"DNS_MARKER {marker} type={qtype}", flush=True)
+        # Return an IPv4 address in the reserved benchmark network. The test
+        # measures resolver transport and has no dependency on an ICMP reply.
+        answer = b""
+        if (qtype, qclass) == (1, 1):
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 0, 4) + socket.inet_aton("198.18.0.53")
+        header = packet[:2] + struct.pack("!HHHHH", 0x8180, 1, bool(answer), 0, 0)
+        listener.sendto(header + packet[12:index + 5] + answer, self.client_address)
 
 
 def serve(database):
@@ -122,8 +166,10 @@ def serve(database):
         socketserver.ThreadingTCPServer((LOCAL, 18100), Stream) as stream,
         socketserver.ThreadingTCPServer((LOCAL, 18101), AuditTCP) as tcp,
         socketserver.ThreadingUDPServer((LOCAL, 18101), AuditUDP) as udp,
+        socketserver.ThreadingUDPServer((LOCAL, 18103), DNSAudit) as dns,
+        IPv6Audit(("::1", 18104), AuditTCP) as ipv6,
     ):
-        for server in (stream, tcp, udp):
+        for server in (stream, tcp, udp, dns, ipv6):
             server.daemon_threads = True
             threading.Thread(target=server.serve_forever, daemon=True).start()
         uvicorn.run(api.app, host=LOCAL, port=18102, access_log=False)

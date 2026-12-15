@@ -3,6 +3,11 @@
 case "$1" in
   tcp) set -- "$2" "$3" ;;
   udp) set -- "$2" "$3" -u ;;
+  ipv6)
+    (printf '%s' "$2"; sleep 1) | timeout 5 nc -w 3 "$4" "$3"
+    exit $?
+    ;;
+  dns) exec timeout 9 ping -4 -c 1 -W 1 "$2.skryon-qa.test" ;;
   *) exit 2 ;;
 esac
 

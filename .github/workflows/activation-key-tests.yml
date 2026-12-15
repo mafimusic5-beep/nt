@@ -40,6 +40,28 @@ permissions:
   contents: read
 
 jobs:
+  published-android-update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [android, android-tv]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          show-progress: false
+      - name: Verify the published signed manifest and APK
+        env:
+          SKRYON_UPDATE_CHANNEL: ${{ matrix.channel }}
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          build_tools=$(find "$sdk_root/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          test -x "$build_tools/apksigner"
+          test -x "$build_tools/aapt"
+          python3 tools/android-qa/verify_published_channel.py "$SKRYON_UPDATE_CHANNEL" "$build_tools"
+
   modern-backend:
     runs-on: ubuntu-latest
     defaults:
@@ -150,7 +172,7 @@ jobs:
       - name: Install isolated acceptance fixture dependencies
         run: python3 -m pip install --quiet -r orchestrator/requirements.txt
       - name: Verify update signatures and background TUN on Android and TV
-        timeout-minutes: 22
+        timeout-minutes: 25
         shell: bash
         run: |
           set -euo pipefail
@@ -170,6 +192,14 @@ jobs:
           adb start-server
           test -s "$HOME/.android/adbkey.pub"
           emulator_pid=
+          address_failed=0
+          export SKRYON_QA_UPSTREAM_DNS
+          SKRYON_QA_UPSTREAM_DNS=$(awk '/^nameserver / && $2 ~ /^[0-9.]+$/ {print $2; exit}' /etc/resolv.conf)
+          test -n "$SKRYON_QA_UPSTREAM_DNS"
+          # The emulator presents its selected DNS as 10.0.2.3. Redirect the
+          # dedicated runner-only address to an unprivileged fixture listener.
+          sudo ip address add 192.0.2.53/32 dev lo
+          sudo iptables -t nat -A OUTPUT -o lo -d 192.0.2.53 -p udp --dport 53 -j REDIRECT --to-ports 18103
           cleanup_avd() {
             if [[ -n "$emulator_pid" ]]; then
               timeout 10s adb -s "$serial" logcat -d -s SkryonTvTest:I || true
@@ -185,6 +215,8 @@ jobs:
             kill "$fixture_pid" 2>/dev/null || true
             wait "$fixture_pid" 2>/dev/null || true
             cat "$RUNNER_TEMP/skryon-acceptance-fixture.log"
+            sudo iptables -t nat -D OUTPUT -o lo -d 192.0.2.53 -p udp --dport 53 -j REDIRECT --to-ports 18103 || true
+            sudo ip address del 192.0.2.53/32 dev lo || true
           }
           trap cleanup EXIT
           for attempt in {1..30}; do
@@ -208,7 +240,7 @@ jobs:
               emulator_args=(-qemu -qmp tcp:127.0.0.1:45570,server=on,wait=off)
             fi
             emulator -avd "$avd_name" -port "$port" -no-window -no-audio -no-snapshot \
-              -memory 2048 -gpu swiftshader -accel on "${emulator_args[@]}" > "$RUNNER_TEMP/skryon-emulator.log" 2>&1 &
+              -memory 2048 -gpu swiftshader -accel on -dns-server 192.0.2.53 "${emulator_args[@]}" > "$RUNNER_TEMP/skryon-emulator.log" 2>&1 &
             emulator_pid=$!
             booted=false
             boot_deadline=$((SECONDS + 240))
@@ -250,12 +282,26 @@ jobs:
             grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-lease-tests.log"
             network_fixture=handoff
             if [[ "$image_type" == android-tv ]]; then network_fixture=capture; fi
+            address_fixture=phone
+            if [[ "$image_type" == android-tv ]]; then address_fixture=tv; fi
             adb -s "$serial" push tools/android-qa/probe-capture.sh /data/local/tmp/skryon-probe-capture.sh
-            timeout 150s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
+            adb -s "$serial" shell ip -6 route show table all
+            if ! timeout 180s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
               -e tvStreamFixture 1 -e networkFixture "$network_fixture" -e hostFixturePort 18100 -e auditPort 18101 -e fixtureApiPort 18102 \
-              com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-network-tests.log"
-            grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-network-tests.log"
-            adb -s "$serial" logcat -d -s SkryonTvTest:I | grep -E 'HANDOFF |CAPTURE_AUDIT '
+              -e addressFixture "$address_fixture" -e ipv6AuditHost fec0::2 \
+              com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-network-tests.log" ||
+              ! grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-network-tests.log"; then
+              address_failed=1
+            fi
+            adb -s "$serial" logcat -d -s SkryonTvTest:I | grep -E 'HANDOFF |CAPTURE_AUDIT |DNS_|IPV6_' || true
+            for phase in before after; do
+              grep -Fx "DNS_MARKER $phase-dns-$address_fixture type=1" "$RUNNER_TEMP/skryon-acceptance-fixture.log" || address_failed=1
+              grep -Fx "TCP_MARKER $phase-ipv6-$address_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log" || address_failed=1
+            done
+            if grep -E "^(DNS_MARKER blocked-dns|TCP_MARKER blocked-ipv6)-$address_fixture( |$)" "$RUNNER_TEMP/skryon-acceptance-fixture.log"; then
+              echo 'A captured system DNS or IPv6 probe reached the underlay directly'
+              address_failed=1
+            fi
             grep -Fx "TCP_MARKER direct-tcp-$network_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log"
             grep -Fx "UDP_MARKER direct-udp-$network_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log"
             if grep -E '^(TCP|UDP)_MARKER routed-' "$RUNNER_TEMP/skryon-acceptance-fixture.log"; then
@@ -269,3 +315,4 @@ jobs:
             emulator_pid=
             avdmanager delete avd --name "$avd_name"
           done
+          test "$address_failed" -eq 0
