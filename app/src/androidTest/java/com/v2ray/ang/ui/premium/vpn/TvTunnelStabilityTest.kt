@@ -21,14 +21,22 @@ import com.v2ray.ang.handler.SettingsManager
 import com.v2ray.ang.handler.SkryonVpnConnectionIntent
 import com.v2ray.ang.handler.V2RayServiceManager
 import com.v2ray.ang.util.MessageUtil
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.json.JSONObject
 
 @RunWith(AndroidJUnit4::class)
 class TvTunnelStabilityTest {
@@ -64,6 +72,8 @@ class TvTunnelStabilityTest {
         assertTrue("The fixture requires a fresh profile store", MmkvManager.getSelectServer().isNullOrEmpty())
         assertNull("Grant VPN consent on the isolated fixture before running it", VpnService.prepare(app))
         val arguments = InstrumentationRegistry.getArguments()
+        val networkFixture = arguments.getString("networkFixture")
+        require(networkFixture == null || networkFixture in setOf("capture", "handoff"))
         val stopControl = arguments.getString("stopControl")
         require(stopControl == null || stopControl in setOf("notification", "manager", "runtime"))
         val soakSeconds = arguments.getString("soakSeconds")?.toInt()
@@ -82,7 +92,11 @@ class TvTunnelStabilityTest {
             shell("svc data " + if (dataWasOn) "enable" else "disable")
         }
         val store = object : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() }
-        val hostPort = InstrumentationRegistry.getArguments().getString("hostFixturePort")?.toIntOrNull()
+        val hostPort = arguments.getString("hostFixturePort")?.toIntOrNull()
+        val auditPort = arguments.getString("auditPort")?.toIntOrNull()
+        val apiPort = arguments.getString("fixtureApiPort")?.toIntOrNull()
+        require(networkFixture == null || listOf(hostPort, auditPort, apiPort).all { it != null && it in 1024..65535 })
+        val previousBypassLan = MmkvManager.decodeSettingsString(AppConfig.PREF_VPN_BYPASS_LAN)
         val payload = ByteArray(2 * 1024 * 1024) { (it % 251).toByte() }
         val listener = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val source = thread(isDaemon = true, name = "tv-stream-fixture") {
@@ -102,15 +116,78 @@ class TvTunnelStabilityTest {
              "outbounds":[{"tag":"blocked","protocol":"blackhole"},{"tag":"fixture","protocol":"freedom","settings":{"redirect":"${if (hostPort != null) "10.0.2.2:$hostPort" else "127.0.0.1:${listener.localPort}"}"}}],
              "routing":{"rules":[{"type":"field","ip":["198.18.0.42/32"],"outboundTag":"fixture"}]}}
         """.trimIndent())
-        fun receiveStream() {
+        fun readStream(): ByteArray {
             val fd = instrumentation.uiAutomation.executeShellCommand("nc -w 8 198.18.0.42 18081")
-            val bytes = ParcelFileDescriptor.AutoCloseInputStream(fd).use { it.readBytes() }
+            return ParcelFileDescriptor.AutoCloseInputStream(fd).use { it.readBytes() }
+        }
+        fun receiveStream() {
+            val bytes = readStream()
             assertEquals("stream length through the Android VPN", payload.size, bytes.size)
             assertArrayEquals(payload, bytes)
+        }
+
+        fun activePhysicalTransport(transport: Int): Boolean {
+            val manager = app.getSystemService(ConnectivityManager::class.java)
+            val network = manager.activeNetwork ?: return false
+            val capabilities = manager.getNetworkCapabilities(network) ?: return false
+            return capabilities.hasTransport(transport) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        }
+
+        fun setFixtureStream(port: Int, available: Boolean) {
+            val connection = URL("http://10.0.2.2:$port/__qa/stream")
+                .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.connectTimeout = 3_000
+            connection.readTimeout = 3_000
+            connection.setRequestProperty("Content-Type", "application/json")
+            try {
+                connection.outputStream.use {
+                    it.write(JSONObject().put("available", available).toString().toByteArray())
+                }
+                assertEquals(200, connection.responseCode)
+                val result = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+                assertEquals(available, result.getBoolean("available"))
+            } finally {
+                connection.disconnect()
+            }
+        }
+
+        fun auditCapturedTraffic(port: Int) {
+            // The app UID is deliberately excluded by the service. Prove that
+            // both listeners are reachable before testing a tunneled shell UID.
+            val address = InetAddress.getByName("10.0.2.2")
+            val tcp = "excluded-tcp".toByteArray()
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(address, port), 3_000)
+                socket.soTimeout = 3_000
+                socket.getOutputStream().write(tcp)
+                assertArrayEquals(tcp, socket.getInputStream().readBytes())
+            }
+            val udp = "excluded-udp".toByteArray()
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 3_000
+                socket.send(DatagramPacket(udp, udp.size, address, port))
+                val reply = DatagramPacket(ByteArray(64), 64)
+                socket.receive(reply)
+                assertArrayEquals(udp, reply.data.copyOf(reply.length))
+            }
+            assertFalse(shell("printf routed-tcp | timeout 5 nc -w 3 10.0.2.2 $port").contains("routed-tcp"))
+            assertFalse(shell("printf routed-udp | timeout 5 nc -u -w 3 10.0.2.2 $port").contains("routed-udp"))
         }
         lateinit var vm: VpnMainViewModel
         val oldBoot = MmkvManager.decodeStartOnBoot()
         try {
+            if (networkFixture != null) MmkvManager.encodeSettings(AppConfig.PREF_VPN_BYPASS_LAN, "2")
+            if (networkFixture == "handoff") {
+                shell("cmd connectivity airplane-mode disable")
+                shell("svc data enable")
+                shell("cmd wifi set-wifi-enabled enabled")
+                waitFor("Wi-Fi is initially the default physical route", 30) {
+                    activePhysicalTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                }
+            }
             MmkvManager.encodeStartOnBoot(true)
             SkryonVpnConnectionIntent.markUserConnected()
             instrumentation.runOnMainSync {
@@ -122,6 +199,52 @@ class TvTunnelStabilityTest {
             assertTrue("physical link initially available", physicalNetwork())
             waitFor("UI observes daemon") { vm.uiState.value.connectionState == VpnConnectionState.Connecting }
             receiveStream()
+            if (networkFixture != null) {
+                val port = requireNotNull(auditPort)
+                val fixturePort = requireNotNull(apiPort)
+                setFixtureStream(fixturePort, false)
+                try {
+                    assertEquals("Test endpoint is unavailable inside TUN", 0, readStream().size)
+                    auditCapturedTraffic(port)
+                    assertEquals("Capture was lost during endpoint failure", initialTunnel, tunnel())
+                } finally {
+                    setFixtureStream(fixturePort, true)
+                }
+                receiveStream()
+                if (networkFixture == "handoff") {
+                    fun verifyHandoff(transport: Int, name: String) {
+                        val started = SystemClock.elapsedRealtime()
+                        waitFor("$name becomes the default physical route", 30) {
+                            assertEquals("handoff replaced the active tunnel", initialTunnel, tunnel())
+                            activePhysicalTransport(transport)
+                        }
+                        val deadline = SystemClock.elapsedRealtime() + 25_000
+                        var bytes = readStream()
+                        while (!bytes.contentEquals(payload) && SystemClock.elapsedRealtime() < deadline) {
+                            assertEquals("handoff replaced the active tunnel", initialTunnel, tunnel())
+                            SystemClock.sleep(300)
+                            bytes = readStream()
+                        }
+                        assertArrayEquals("new TCP transfer on $name", payload, bytes)
+                        assertEquals("handoff replaced the active tunnel", initialTunnel, tunnel())
+                        Log.i("SkryonTvTest", "HANDOFF $name handle=$initialTunnel bytes=${bytes.size} elapsedMs=${SystemClock.elapsedRealtime() - started}")
+                        auditCapturedTraffic(port)
+                    }
+                    shell("cmd wifi set-wifi-enabled disabled")
+                    verifyHandoff(NetworkCapabilities.TRANSPORT_CELLULAR, "cellular")
+                    shell("cmd wifi set-wifi-enabled enabled")
+                    verifyHandoff(NetworkCapabilities.TRANSPORT_WIFI, "wifi")
+                }
+                V2RayServiceManager.stopVService(app)
+                waitFor("manual OFF closes the audited tunnel") { tunnel() == null }
+                // Confirm the shell's same TCP and UDP commands reach the
+                // listeners once capture has been removed.
+                val directTcp = "direct-tcp-$networkFixture"
+                assertTrue(shell("printf $directTcp | timeout 5 nc -w 3 10.0.2.2 $port").contains(directTcp))
+                shell("printf direct-udp-$networkFixture | timeout 5 nc -u -w 3 10.0.2.2 $port")
+                Log.i("SkryonTvTest", "CAPTURE_AUDIT $networkFixture completed")
+                return
+            }
             if (stopControl != null) {
                 val explicitOff = stopControl != "runtime"
                 when (stopControl) {
@@ -225,7 +348,10 @@ class TvTunnelStabilityTest {
             assertFalse(SkryonVpnConnectionIntent.isArmed())
             assertNull("network recovery must respect manual OFF", tunnel())
         } finally {
-            if (mode == "physical") restorePhysicalNetwork()
+            if (mode == "physical" || networkFixture == "handoff") restorePhysicalNetwork()
+            if (networkFixture != null) {
+                MmkvManager.encodeSettings(AppConfig.PREF_VPN_BYPASS_LAN, previousBypassLan ?: "1")
+            }
             SkryonVpnConnectionIntent.markUserDisconnected()
             V2RayServiceManager.stopVService(app)
             MmkvManager.encodeStartOnBoot(oldBoot)
