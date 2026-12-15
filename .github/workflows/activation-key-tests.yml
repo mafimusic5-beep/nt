@@ -250,6 +250,7 @@ jobs:
             grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-lease-tests.log"
             network_fixture=handoff
             if [[ "$image_type" == android-tv ]]; then network_fixture=capture; fi
+            adb -s "$serial" push tools/android-qa/probe-capture.sh /data/local/tmp/skryon-probe-capture.sh
             timeout 150s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
               -e tvStreamFixture 1 -e networkFixture "$network_fixture" -e hostFixturePort 18100 -e auditPort 18101 -e fixtureApiPort 18102 \
               com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-network-tests.log"

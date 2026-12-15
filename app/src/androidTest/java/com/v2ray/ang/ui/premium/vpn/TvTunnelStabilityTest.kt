@@ -154,6 +154,10 @@ class TvTunnelStabilityTest {
             }
         }
 
+        // Use an explicit shell script so UiAutomation gives the probe to nc on stdin.
+        fun probeCapturedTraffic(protocol: String, marker: String, port: Int): String =
+            shell("sh /data/local/tmp/skryon-probe-capture.sh $protocol $marker $port")
+
         fun auditCapturedTraffic(port: Int) {
             // The app UID is deliberately excluded by the service. Prove that
             // both listeners are reachable before testing a tunneled shell UID.
@@ -173,8 +177,8 @@ class TvTunnelStabilityTest {
                 socket.receive(reply)
                 assertArrayEquals("ACK:excluded-udp".toByteArray(), reply.data.copyOf(reply.length))
             }
-            assertFalse(shell("printf routed-tcp | timeout 5 nc -w 3 10.0.2.2 $port").contains("ACK:routed-tcp"))
-            assertFalse(shell("printf routed-udp | timeout 5 nc -u -w 3 10.0.2.2 $port").contains("ACK:routed-udp"))
+            assertFalse(probeCapturedTraffic("tcp", "routed-tcp", port).contains("ACK:routed-tcp"))
+            assertFalse(probeCapturedTraffic("udp", "routed-udp", port).contains("ACK:routed-udp"))
         }
         lateinit var vm: VpnMainViewModel
         val oldBoot = MmkvManager.decodeStartOnBoot()
@@ -240,8 +244,9 @@ class TvTunnelStabilityTest {
                 // Confirm the shell's same TCP and UDP commands reach the
                 // listeners once capture has been removed.
                 val directTcp = "direct-tcp-$networkFixture"
-                assertTrue(shell("printf $directTcp | timeout 5 nc -w 3 10.0.2.2 $port").contains("ACK:$directTcp"))
-                shell("printf direct-udp-$networkFixture | timeout 5 nc -u -w 3 10.0.2.2 $port")
+                val directUdp = "direct-udp-$networkFixture"
+                assertEquals("Direct TCP control after manual OFF", "ACK:$directTcp", probeCapturedTraffic("tcp", directTcp, port))
+                assertEquals("Direct UDP control after manual OFF", "ACK:$directUdp", probeCapturedTraffic("udp", directUdp, port))
                 Log.i("SkryonTvTest", "CAPTURE_AUDIT $networkFixture completed")
                 return
             }
