@@ -1,6 +1,7 @@
 """Local Android emulator fixtures. Never connects to the production pool."""
 
 import os
+import secrets
 from pathlib import Path
 import socketserver
 import sqlite3
@@ -28,7 +29,7 @@ class AuditTCP(socketserver.BaseRequestHandler):
         self.request.settimeout(4)
         marker = self.request.recv(64).decode("ascii", errors="replace").strip()
         print(f"TCP_MARKER {marker}", flush=True)
-        self.request.sendall(marker.encode())
+        self.request.sendall(f"ACK:{marker}".encode())
 
 
 class AuditUDP(socketserver.BaseRequestHandler):
@@ -36,12 +37,14 @@ class AuditUDP(socketserver.BaseRequestHandler):
         packet, sock = self.request
         marker = packet.decode("ascii", errors="replace").strip()
         print(f"UDP_MARKER {marker}", flush=True)
-        sock.sendto(marker.encode(), self.client_address)
+        sock.sendto(f"ACK:{marker}".encode(), self.client_address)
 
 
 def serve(database):
     os.environ["DATABASE_PATH"] = str(database)
     os.environ["DEFAULT_SERVER_CONFIG"] = ""
+    gate_key = secrets.token_urlsafe(32)
+    os.environ["DEVICE_GATE_API_KEY"] = gate_key
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "orchestrator"))
 
     import api
@@ -56,7 +59,7 @@ def serve(database):
         state["reject_russia"] = True
         state["attempted"] = []
         code = storage.create_checkout_code("personal", 1, customer="isolated-android-qa")
-        return {"access_key": code["code"]}
+        return {"access_key": code["code"], "fixture_gate_key": gate_key}
 
     @api.app.post("/__qa/stream")
     def set_stream(data: dict):
@@ -89,6 +92,9 @@ def serve(database):
             "pool_node_name": "isolated-fixture",
             "pool_region": "qa",
             "pool_config": "isolated-fixture-config",
+            "pool_gate_server_name": "gate.fixture.invalid",
+            "pool_gate_spki_sha256": "a" * 64,
+            "pool_client_port": 18443,
         }
         storage.save_device_pool_assignment(raw_code, device_id, assignment)
         return assignment

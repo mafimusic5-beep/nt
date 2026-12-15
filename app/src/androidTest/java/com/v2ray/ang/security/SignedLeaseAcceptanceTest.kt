@@ -15,6 +15,7 @@ import org.junit.runner.RunWith
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
+import java.util.UUID
 
 /** Android's real keystore proofs against the isolated orchestrator and a simulated pool. */
 @RunWith(AndroidJUnit4::class)
@@ -74,7 +75,9 @@ class SignedLeaseAcceptanceTest {
         val port = requireNotNull(arg).toInt()
         require(port in 1024..65535)
         val app = instrumentation.targetContext.applicationContext
-        val accessKey = request(port, "/__qa/new-profile").body.getString("access_key")
+        val fixture = request(port, "/__qa/new-profile").body
+        val accessKey = fixture.getString("access_key")
+        val gateKey = fixture.getString("fixture_gate_key")
 
         fun signed(method: String, path: String, signingPath: String = path): Map<String, String> {
             val proof = EmeryDeviceIdentity.buildRequestProof(method, signingPath, accessKey)
@@ -121,6 +124,29 @@ class SignedLeaseAcceptanceTest {
             return request(port, path, "POST", signed("POST", path), JSONObject().put("session_id", session))
         }
 
+        fun gateProof(pin: String = "a".repeat(64)): JSONObject {
+            val host = "gate.fixture.invalid"
+            val issued = System.currentTimeMillis().toString()
+            val nonce = UUID.randomUUID().toString()
+            val proof = EmeryDeviceIdentity.buildGatewayProof(17, 3, host, pin, issued, nonce)
+            return JSONObject()
+                .put("assignment_id", 17)
+                .put("node_id", 3)
+                .put("gate_server_name", host)
+                .put("gate_spki_sha256", pin)
+                .put("server_issued_at", issued)
+                .put("server_nonce", nonce)
+                .put("device_id", proof.deviceId)
+                .put("timestamp", proof.timestampMillis)
+                .put("client_nonce", proof.clientNonce)
+                .put("signature", proof.signatureBase64)
+                .put("signature_algorithm", proof.signatureAlgorithm)
+        }
+        fun authorize(proof: JSONObject, trustedGateway: Boolean = true): Reply {
+            val headers = if (trustedGateway) mapOf("X-Device-Gate-Key" to gateKey) else emptyMap()
+            return request(port, "/api/device-gate/authorize", "POST", headers, proof)
+        }
+
         val previousMode = RegionalPolicyManager.readMode()
         try {
             RegionalPolicyManager.apply(app, RegionalPolicyMode.International).getOrThrow()
@@ -131,6 +157,13 @@ class SignedLeaseAcceptanceTest {
             val renewed = control("heartbeat", original)
             assertEquals("Renewal of current lease", 200, renewed.status)
             assertTrue(renewed.body.getBoolean("ok"))
+            val gate = gateProof()
+            assertEquals("The gateway requires its own credential", 403, authorize(gate, trustedGateway = false).status)
+            val tunnelAuthorization = authorize(gate)
+            assertEquals("The active signed lease is eligible for a new gateway connection", 200, tunnelAuthorization.status)
+            assertTrue(tunnelAuthorization.body.getBoolean("allowed"))
+            assertEquals("Gateway proof is single-use", "device_replay_detected", authorize(gate).body.getString("reason"))
+            assertEquals("Gateway pin belongs to the assignment", 403, authorize(gateProof("b".repeat(64))).status)
             val expire = request(
                 port, "/__qa/expire", "POST",
                 payload = JSONObject().put("session_id", original),
@@ -139,6 +172,7 @@ class SignedLeaseAcceptanceTest {
             val expired = control("heartbeat", original)
             assertEquals(409, expired.status)
             assertEquals("vpn_session_expired", expired.body.getString("reason"))
+            assertEquals("An expired session cannot authorize a new gateway connection", 403, authorize(gateProof()).status)
             val replacement = acquire()
             assertEquals("Signed re-acquire after expiry", 200, replacement.status)
             val current = replacement.body.getString("session_id")
@@ -147,6 +181,7 @@ class SignedLeaseAcceptanceTest {
             assertEquals("Same tunnel configuration", fingerprint, vpnImportFingerprint(replacement.body.getString("import_text")))
             assertEquals("Old lease must not release its replacement", 409, control("release", original).status)
             assertEquals("Replacement still renews", 200, control("heartbeat", current).status)
+            assertEquals("The replacement authorizes the same gateway", 200, authorize(gateProof()).status)
             assertEquals("Release the active lease", 200, control("release", current).status)
 
             RegionalPolicyManager.apply(app, RegionalPolicyMode.Russia).getOrThrow()

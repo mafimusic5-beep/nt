@@ -163,7 +163,7 @@ class TvTunnelStabilityTest {
                 socket.connect(InetSocketAddress(address, port), 3_000)
                 socket.soTimeout = 3_000
                 socket.getOutputStream().write(tcp)
-                assertArrayEquals(tcp, socket.getInputStream().readBytes())
+                assertArrayEquals("ACK:excluded-tcp".toByteArray(), socket.getInputStream().readBytes())
             }
             val udp = "excluded-udp".toByteArray()
             DatagramSocket().use { socket ->
@@ -171,10 +171,10 @@ class TvTunnelStabilityTest {
                 socket.send(DatagramPacket(udp, udp.size, address, port))
                 val reply = DatagramPacket(ByteArray(64), 64)
                 socket.receive(reply)
-                assertArrayEquals(udp, reply.data.copyOf(reply.length))
+                assertArrayEquals("ACK:excluded-udp".toByteArray(), reply.data.copyOf(reply.length))
             }
-            assertFalse(shell("printf routed-tcp | timeout 5 nc -w 3 10.0.2.2 $port").contains("routed-tcp"))
-            assertFalse(shell("printf routed-udp | timeout 5 nc -u -w 3 10.0.2.2 $port").contains("routed-udp"))
+            assertFalse(shell("printf routed-tcp | timeout 5 nc -w 3 10.0.2.2 $port").contains("ACK:routed-tcp"))
+            assertFalse(shell("printf routed-udp | timeout 5 nc -u -w 3 10.0.2.2 $port").contains("ACK:routed-udp"))
         }
         lateinit var vm: VpnMainViewModel
         val oldBoot = MmkvManager.decodeStartOnBoot()
@@ -240,7 +240,7 @@ class TvTunnelStabilityTest {
                 // Confirm the shell's same TCP and UDP commands reach the
                 // listeners once capture has been removed.
                 val directTcp = "direct-tcp-$networkFixture"
-                assertTrue(shell("printf $directTcp | timeout 5 nc -w 3 10.0.2.2 $port").contains(directTcp))
+                assertTrue(shell("printf $directTcp | timeout 5 nc -w 3 10.0.2.2 $port").contains("ACK:$directTcp"))
                 shell("printf direct-udp-$networkFixture | timeout 5 nc -u -w 3 10.0.2.2 $port")
                 Log.i("SkryonTvTest", "CAPTURE_AUDIT $networkFixture completed")
                 return

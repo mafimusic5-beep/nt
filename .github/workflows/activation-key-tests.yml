@@ -244,12 +244,17 @@ jobs:
                 | tee "$RUNNER_TEMP/skryon-stop-tests.log"
               grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-stop-tests.log"
             done
+            timeout 90s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.security.SignedLeaseAcceptanceTest \
+              -e signedFixturePort 18102 com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
+              | tee "$RUNNER_TEMP/skryon-lease-tests.log"
+            grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-lease-tests.log"
             network_fixture=handoff
             if [[ "$image_type" == android-tv ]]; then network_fixture=capture; fi
             timeout 150s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
               -e tvStreamFixture 1 -e networkFixture "$network_fixture" -e hostFixturePort 18100 -e auditPort 18101 -e fixtureApiPort 18102 \
               com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-network-tests.log"
             grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-network-tests.log"
+            adb -s "$serial" logcat -d -s SkryonTvTest:I | grep -E 'HANDOFF |CAPTURE_AUDIT '
             grep -Fx "TCP_MARKER direct-tcp-$network_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log"
             grep -Fx "UDP_MARKER direct-udp-$network_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log"
             if grep -E '^(TCP|UDP)_MARKER routed-' "$RUNNER_TEMP/skryon-acceptance-fixture.log"; then
@@ -259,10 +264,6 @@ jobs:
             if [[ "$image_type" == android-tv ]]; then
               timeout 9m python3 tools/android-qa/verify_tv_ethernet_recovery.py --serial "$serial" --qmp-port 45570
             fi
-            timeout 90s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.security.SignedLeaseAcceptanceTest \
-              -e signedFixturePort 18102 com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
-              | tee "$RUNNER_TEMP/skryon-lease-tests.log"
-            grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-lease-tests.log"
             cleanup_avd
             emulator_pid=
             avdmanager delete avd --name "$avd_name"
