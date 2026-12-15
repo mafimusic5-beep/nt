@@ -207,7 +207,7 @@ class MainActivity : HelperBaseActivity(), NavigationView.OnNavigationItemSelect
 
     fun restartV2Ray() {
         if (mainViewModel.isRunning.value == true) {
-            V2RayServiceManager.stopVService(this)
+            V2RayServiceManager.stopVServiceRuntime(this)
         }
         lifecycleScope.launch {
             delay(500)

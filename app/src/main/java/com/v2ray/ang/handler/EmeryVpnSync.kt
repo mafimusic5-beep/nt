@@ -11,23 +11,51 @@ import com.v2ray.ang.ui.premium.SKRYON_VPN_SESSION_ID_PREF
 import com.v2ray.ang.ui.premium.SKRYON_VPN_IMPORT_FINGERPRINT_PREF
 import com.v2ray.ang.service.vpnImportFingerprint
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
- * Only retry explicit, non-committed preparation states. Do not blindly repeat
- * acquire on a network timeout / HTTP 5xx: the server might already have
- * created a signed session whose response was lost.
+ * One bounded transport recovery for the same device, region and policy.
+ * The acquire endpoint reuses the device's active lease. Each invocation
+ * builds a fresh proof; the HTTP layer may never resend that proof.
+ * Do not retry authentication, capacity, or ambiguous HTTP 5xx failures.
  */
 internal fun shouldRetrySkryonAcquire(reason: String?, retriesDone: Int): Boolean =
-    retriesDone < 2 && reason?.trim()?.lowercase() in setOf(
+    when (reason?.trim()?.lowercase(java.util.Locale.ROOT)) {
+        "network" -> retriesDone == 0
         "assignment_install_in_progress",
         "assignment_maintenance_in_progress",
         "assignment_state_changed_retry",
-    )
+        // The API releases the lease when the pool has not confirmed the policy.
+        "traffic_policy_not_applied" -> retriesDone < 2
+        else -> false
+    }
+
+internal suspend fun <T> retrySkryonAcquire(
+    wait: suspend (Long) -> Unit = { delay(it) },
+    acquire: suspend () -> Result<T>,
+): Result<T> {
+    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+    var result = acquire()
+    var retriesDone = 0
+    while (result.isFailure && shouldRetrySkryonAcquire(result.exceptionOrNull()?.message, retriesDone)) {
+        val transportFailure = result.exceptionOrNull()?.message == "network"
+        retriesDone++
+        wait(if (transportFailure) 2_000L else 1_000L * retriesDone)
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        result = acquire()
+    }
+    return result
+}
 
 object EmeryVpnSync {
+    internal val connectionMutex = Mutex()
+    internal const val SESSION_POLICY_PREF = "SKRYON_VPN_SESSION_POLICY"
 
     private fun ensureEmerySubscription() {
         val id = AppConfig.EMERY_BACKEND_SUBSCRIPTION_ID
@@ -129,19 +157,17 @@ object EmeryVpnSync {
 
     suspend fun connectToServer(accessKey: String, serverId: Long): Result<ConnectServerResult> = withContext(Dispatchers.IO) {
         ensureEmerySubscription()
-        val trafficPolicy = (
-            RegionalPolicyManager.readMode() ?: RegionalPolicyMode.International
-        ).storageValue
-        var connectResult = EmeryBackendClient.connectServer(accessKey, serverId, trafficPolicy)
-        var retriesDone = 0
-        while (connectResult.isFailure &&
-            shouldRetrySkryonAcquire(connectResult.exceptionOrNull()?.message, retriesDone)
-        ) {
-            retriesDone++
-            // Wait for backend assignment preparation to settle without requiring
-            // a second user tap. Bounded to two retries (1 s + 2 s).
-            delay(1_000L * retriesDone)
-            connectResult = EmeryBackendClient.connectServer(accessKey, serverId, trafficPolicy)
+        val trafficPolicy = RegionalPolicyManager.connectionPolicy()
+        val connectResult = retrySkryonAcquire {
+            if (!SkryonVpnConnectionIntent.isArmed() || RegionalPolicyManager.connectionPolicy() != trafficPolicy) {
+                Result.failure(IllegalStateException("vpn_request_superseded"))
+            } else {
+                // Capture a response even if cancellation arrives after the
+                // server creates the lease. The finally block can then release it.
+                withContext(NonCancellable) {
+                    EmeryBackendClient.connectServer(accessKey, serverId, trafficPolicy)
+                }
+            }
         }
         val payload = connectResult.getOrElse { err ->
             val code = when (err.message) {
@@ -167,71 +193,83 @@ object EmeryVpnSync {
             return@withContext Result.failure(err)
         }
 
-        val preparedImportText = try {
-            EmeryDeviceGateConfig.prepareImportText(payload.importText)
-        } catch (error: Exception) {
-            EmeryBackendClient.releaseVpnSession(accessKey, payload.sessionId)
-            ManualModeDiagnostics.reportError(
-                code = ManualDiagnosticCodes.VPN_IMPORT_FAILED,
-                message = "Device-bound server config was rejected",
-                source = "EmeryVpnSync.connectToServer",
-                details = "serverId=$serverId reason=${error.javaClass.simpleName}",
+        var retained = false
+        try {
+            currentCoroutineContext().ensureActive()
+            if (!SkryonVpnConnectionIntent.isArmed() || RegionalPolicyManager.connectionPolicy() != trafficPolicy) {
+                return@withContext Result.failure(IllegalStateException("vpn_request_superseded"))
+            }
+            val preparedImportText = try {
+                EmeryDeviceGateConfig.prepareImportText(payload.importText)
+            } catch (error: Exception) {
+                ManualModeDiagnostics.reportError(
+                    code = ManualDiagnosticCodes.VPN_IMPORT_FAILED,
+                    message = "Device-bound server config was rejected",
+                    source = "EmeryVpnSync.connectToServer",
+                    details = "serverId=$serverId reason=${error.javaClass.simpleName}",
+                )
+                return@withContext Result.failure(IllegalStateException("device_gate_config_invalid"))
+            }
+            val (count, _) = AngConfigManager.importBatchConfig(
+                preparedImportText,
+                AppConfig.EMERY_BACKEND_SUBSCRIPTION_ID,
+                append = false,
             )
-            return@withContext Result.failure(IllegalStateException("device_gate_config_invalid"))
-        }
-        val (count, _) = AngConfigManager.importBatchConfig(
-            preparedImportText,
-            AppConfig.EMERY_BACKEND_SUBSCRIPTION_ID,
-            append = false,
-        )
-        if (count <= 0) {
-            EmeryBackendClient.releaseVpnSession(accessKey, payload.sessionId)
-            ManualModeDiagnostics.reportError(
-                code = ManualDiagnosticCodes.VPN_IMPORT_FAILED,
-                message = "Import returned zero profiles",
-                source = "EmeryVpnSync.connectToServer",
-                details = "serverId=$serverId",
-            )
-            return@withContext Result.failure(IllegalStateException("import_failed"))
-        }
+            if (count <= 0) {
+                ManualModeDiagnostics.reportError(
+                    code = ManualDiagnosticCodes.VPN_IMPORT_FAILED,
+                    message = "Import returned zero profiles",
+                    source = "EmeryVpnSync.connectToServer",
+                    details = "serverId=$serverId",
+                )
+                return@withContext Result.failure(IllegalStateException("import_failed"))
+            }
 
-        val selectedGuid = MmkvManager.decodeServerList(AppConfig.EMERY_BACKEND_SUBSCRIPTION_ID).firstOrNull().orEmpty()
-        if (selectedGuid.isBlank()) {
-            EmeryBackendClient.releaseVpnSession(accessKey, payload.sessionId)
-            ManualModeDiagnostics.reportError(
-                code = ManualDiagnosticCodes.SELECTED_SERVER_MISSING,
-                message = "Imported profile not selected",
-                source = "EmeryVpnSync.connectToServer",
-                details = "serverId=$serverId",
+            val selectedGuid = MmkvManager.decodeServerList(AppConfig.EMERY_BACKEND_SUBSCRIPTION_ID).firstOrNull().orEmpty()
+            if (selectedGuid.isBlank()) {
+                ManualModeDiagnostics.reportError(
+                    code = ManualDiagnosticCodes.SELECTED_SERVER_MISSING,
+                    message = "Imported profile not selected",
+                    source = "EmeryVpnSync.connectToServer",
+                    details = "serverId=$serverId",
+                )
+                return@withContext Result.failure(IllegalStateException("selected_server_missing"))
+            }
+            MmkvManager.setSelectServer(selectedGuid)
+            MmkvManager.encodeSettings(SKRYON_SERVER_ID_PREF, payload.serverId)
+            // Reacquiring a lease after a long offline period may return a changed
+            // server profile. Keep a hash of the *running* profile so the service
+            // cannot silently pair an old tunnel with a new server assignment.
+            MmkvManager.encodeSettings(SKRYON_VPN_IMPORT_FINGERPRINT_PREF, vpnImportFingerprint(payload.importText))
+            MmkvManager.encodeSettings(SESSION_POLICY_PREF, trafficPolicy)
+            MmkvManager.encodeSettings(SKRYON_VPN_SESSION_ID_PREF, payload.sessionId)
+            retained = true
+            ManualModeDiagnostics.clearError()
+            ManualModeDiagnostics.recordSuccessStep("Server selected: ${payload.city}")
+            ManualModeDebugLogger.log(
+                hypothesisId = "H4",
+                location = "EmeryVpnSync.kt:connectToServer",
+                message = "server imported and selected",
+                data = JSONObject()
+                    .put("serverId", payload.serverId)
+                    .put("city", payload.city)
+                    .put("trafficPolicy", trafficPolicy)
+                    .put("selectedGuid", selectedGuid),
             )
-            return@withContext Result.failure(IllegalStateException("selected_server_missing"))
+            Result.success(
+                ConnectServerResult(
+                    serverId = payload.serverId,
+                    city = payload.city,
+                    selectedGuid = selectedGuid,
+                    sessionId = payload.sessionId,
+                )
+            )
+        } finally {
+            if (!retained) {
+                withContext(NonCancellable) {
+                    EmeryBackendClient.releaseVpnSession(accessKey, payload.sessionId)
+                }
+            }
         }
-        MmkvManager.setSelectServer(selectedGuid)
-        MmkvManager.encodeSettings(SKRYON_SERVER_ID_PREF, payload.serverId)
-        // Reacquiring a lease after a long offline period may return a changed
-        // server profile. Keep a hash of the *running* profile so the service
-        // cannot silently pair an old tunnel with a new server assignment.
-        MmkvManager.encodeSettings(SKRYON_VPN_IMPORT_FINGERPRINT_PREF, vpnImportFingerprint(payload.importText))
-        MmkvManager.encodeSettings(SKRYON_VPN_SESSION_ID_PREF, payload.sessionId)
-        ManualModeDiagnostics.clearError()
-        ManualModeDiagnostics.recordSuccessStep("Server selected: ${payload.city}")
-        ManualModeDebugLogger.log(
-            hypothesisId = "H4",
-            location = "EmeryVpnSync.kt:connectToServer",
-            message = "server imported and selected",
-            data = JSONObject()
-                .put("serverId", payload.serverId)
-                .put("city", payload.city)
-                .put("trafficPolicy", trafficPolicy)
-                .put("selectedGuid", selectedGuid),
-        )
-        Result.success(
-            ConnectServerResult(
-                serverId = payload.serverId,
-                city = payload.city,
-                selectedGuid = selectedGuid,
-                sessionId = payload.sessionId,
-            )
-        )
     }
 }

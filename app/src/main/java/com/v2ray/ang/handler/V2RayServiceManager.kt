@@ -40,19 +40,23 @@ object V2RayServiceManager {
         ERROR,
     }
 
-    private val coreController: CoreController = V2RayNativeManager.newCoreController(CoreCallback())
+    private val coreControllerDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        V2RayNativeManager.newCoreController(CoreCallback())
+    }
+    private val coreController: CoreController by coreControllerDelegate
+    private fun isLocalCoreRunning(): Boolean =
+        coreControllerDelegate.isInitialized() && coreController.isRunning
     private val mMsgReceive = ReceiveMessageHandler()
     private var currentConfig: ProfileItem? = null
     private var currentGuid: String? = null
     @Volatile
     private var serviceReceiverRegistered = false
-    private val _vpnState = MutableStateFlow(if (coreController.isRunning) VpnRuntimeState.CONNECTED else VpnRuntimeState.DISCONNECTED)
+    private val _vpnState = MutableStateFlow(if (isLocalCoreRunning()) VpnRuntimeState.CONNECTED else VpnRuntimeState.DISCONNECTED)
     val vpnState: StateFlow<VpnRuntimeState> = _vpnState.asStateFlow()
 
     var serviceControl: SoftReference<ServiceControl>? = null
         set(value) {
             field = value
-            V2RayNativeManager.initCoreEnv(value?.get()?.getService())
             syncVpnStateWithCore("service_control_set")
         }
 
@@ -67,13 +71,13 @@ object V2RayServiceManager {
             data = JSONObject()
                 .put("state", newState.name)
                 .put("reason", reason)
-                .put("coreRunning", coreController.isRunning),
+                .put("coreRunning", isLocalCoreRunning()),
         )
         // #endregion
     }
 
     fun syncVpnStateWithCore(reason: String = "sync_with_core") {
-        if (coreController.isRunning) {
+        if (isLocalCoreRunning()) {
             updateVpnState(VpnRuntimeState.CONNECTED, reason)
         } else {
             updateVpnState(VpnRuntimeState.DISCONNECTED, reason)
@@ -93,7 +97,7 @@ object V2RayServiceManager {
             message = "start_toggle_called",
             runId = "pre-fix",
             data = JSONObject()
-                .put("coreRunning", coreController.isRunning)
+                .put("coreRunning", isLocalCoreRunning())
                 .put("hasSelectedServer", !MmkvManager.getSelectServer().isNullOrEmpty()),
         )
         // #endregion
@@ -115,6 +119,16 @@ object V2RayServiceManager {
             // #endregion
             context.toast(R.string.app_tile_first_use)
             return false
+        }
+        if (SettingsManager.isVpnMode() && EmeryAccessManager.loadProfile() != null &&
+            MmkvManager.decodeStartOnBoot() && !com.v2ray.ang.update.AndroidUpdates.blocked(context)
+        ) {
+            // An explicit toggle ON after OFF uses the signed worker rather
+            // than launching an imported profile with an unchecked lease.
+            SkryonVpnConnectionIntent.armForAutoStart()
+            SkryonVpnAutoConnectScheduler.ensureScheduled(context)
+            SkryonVpnAutoConnectScheduler.requestOnce(context)
+            return true
         }
         val started = startContextService(context)
         if (!started) {
@@ -145,7 +159,7 @@ object V2RayServiceManager {
             message = "start_vservice_called",
             runId = "pre-fix",
             data = JSONObject()
-                .put("coreRunning", coreController.isRunning)
+                .put("coreRunning", isLocalCoreRunning())
                 .put("guidProvided", guid != null)
                 .put("selectedBefore", MmkvManager.getSelectServer().orEmpty()),
         )
@@ -158,21 +172,30 @@ object V2RayServiceManager {
         return startContextService(context, explicitUserStart = guid != null)
     }
 
-    /**
-     * Stops the V2Ray service.
-     * @param context The context from which the service is stopped.
-     */
+    /** Explicit OFF from a user control such as the tile, widget or Tasker. */
     fun stopVService(context: Context) {
-        //context.toast(R.string.toast_services_stop)
-        updateVpnState(VpnRuntimeState.DISCONNECTING, "stop_requested_by_ui")
+        recordUserDisconnect(context)
+        stopVServiceRuntime(context)
+    }
+
+    /** Stop the daemon while keeping the caller's existing connection intent. */
+    fun stopVServiceRuntime(context: Context) {
+        updateVpnState(VpnRuntimeState.DISCONNECTING, "stop_requested")
         MessageUtil.sendMsg2Service(context, AppConfig.MSG_STATE_STOP, "")
+    }
+
+    private fun recordUserDisconnect(context: Context) {
+        SkryonVpnConnectionIntent.markUserDisconnected()
+        runCatching { SkryonVpnAutoConnectScheduler.cancel(context) }.onFailure {
+            Log.w(AppConfig.TAG, "StartCore-Manager: Failed to cancel queued VPN recovery", it)
+        }
     }
 
     /**
      * Checks if the V2Ray service is running.
      * @return True if the service is running, false otherwise.
      */
-    fun isRunning() = coreController.isRunning
+    fun isRunning() = isLocalCoreRunning()
 
     /**
      * Gets the name of the currently running server.
@@ -186,8 +209,9 @@ object V2RayServiceManager {
      * @param context The context from which the service is started.
      */
     private fun startContextService(context: Context, explicitUserStart: Boolean = false): Boolean {
+        if (com.v2ray.ang.update.AndroidUpdates.blocked(context)) return false
         val guid = MmkvManager.getSelectServer()
-        if (coreController.isRunning) {
+        if (isLocalCoreRunning()) {
             if (guid != null && guid == currentGuid) {
                 Log.w(AppConfig.TAG, "StartCore-Manager: Requested profile is already running")
                 updateVpnState(VpnRuntimeState.CONNECTED, "start_context_requested_profile_running")
@@ -345,7 +369,7 @@ object V2RayServiceManager {
      * Starts the V2Ray core service.
      */
     fun startCoreLoop(vpnInterface: ParcelFileDescriptor?): Boolean {
-        if (coreController.isRunning) {
+        if (isLocalCoreRunning()) {
             Log.w(AppConfig.TAG, "StartCore-Manager: Core already running")
             updateVpnState(VpnRuntimeState.CONNECTED, "start_core_loop_already_running")
             return false
@@ -372,6 +396,18 @@ object V2RayServiceManager {
             return false
         }
 
+        // Binding a ServiceControl must not load Go/Xray during Android's
+        // service creation. The VPN service is already in foreground here.
+        try {
+            if (service is V2RayProxyOnlyService) {
+                NotificationManager.showRecoveryNotification(restoring = false)
+            }
+            V2RayNativeManager.initCoreEnv(service)
+        } catch (error: Exception) {
+            Log.e(AppConfig.TAG, "StartCore-Manager: Native environment initialization failed", error)
+            updateVpnState(VpnRuntimeState.ERROR, "native_environment_init_failed")
+            return false
+        }
         Log.i(AppConfig.TAG, "StartCore-Manager: Starting core loop for ${config.remarks}")
         val result = V2rayConfigManager.getV2rayConfig(service, guid)
         if (!result.status) {
@@ -415,7 +451,6 @@ object V2RayServiceManager {
         }
 
         try {
-            NotificationManager.showNotification(currentConfig)
             coreController.startLoop(result.content, tunFd)
         } catch (e: Exception) {
             Log.e(AppConfig.TAG, "StartCore-Manager: Failed to start core loop", e)
@@ -439,7 +474,7 @@ object V2RayServiceManager {
             return false
         }
 
-        if (coreController.isRunning == false) {
+        if (isLocalCoreRunning() == false) {
             Log.e(AppConfig.TAG, "StartCore-Manager: Core failed to start")
             MessageUtil.sendMsg2UI(service, AppConfig.MSG_STATE_START_FAILURE, "")
             NotificationManager.cancelNotification()
@@ -462,6 +497,7 @@ object V2RayServiceManager {
         }
 
         try {
+            NotificationManager.showNotification(currentConfig)
             MessageUtil.sendMsg2UI(service, AppConfig.MSG_STATE_START_SUCCESS, "")
             NotificationManager.startSpeedNotification(currentConfig)
             currentGuid = guid
@@ -506,13 +542,13 @@ object V2RayServiceManager {
      * Unregisters broadcast receivers, stops notifications, and shuts down plugins.
      * @return True if the core was stopped successfully, false otherwise.
      */
-    fun stopCoreLoop(): Boolean {
+    fun stopCoreLoop(notifyStopped: Boolean = true): Boolean {
         val service = getService() ?: return false
 
         updateVpnState(VpnRuntimeState.DISCONNECTING, "stop_core_loop_enter")
         currentGuid = null
         currentConfig = null
-        if (coreController.isRunning) {
+        if (isLocalCoreRunning()) {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     coreController.stopLoop()
@@ -522,7 +558,9 @@ object V2RayServiceManager {
             }
         }
 
-        MessageUtil.sendMsg2UI(service, AppConfig.MSG_STATE_STOP_SUCCESS, "")
+        if (notifyStopped) {
+            MessageUtil.sendMsg2UI(service, AppConfig.MSG_STATE_STOP_SUCCESS, "")
+        }
         NotificationManager.cancelNotification()
         updateVpnState(VpnRuntimeState.DISCONNECTED, "stop_core_loop_success")
 
@@ -551,7 +589,7 @@ object V2RayServiceManager {
      * @return The statistics value.
      */
     fun queryStats(tag: String, link: String): Long {
-        return coreController.queryStats(tag, link)
+        return if (coreControllerDelegate.isInitialized()) coreController.queryStats(tag, link) else 0L
     }
 
     /**
@@ -560,7 +598,7 @@ object V2RayServiceManager {
      * Also fetches remote IP information if the delay test was successful.
      */
     private fun measureV2rayDelay() {
-        if (coreController.isRunning == false) {
+        if (isLocalCoreRunning() == false) {
             return
         }
 
@@ -657,9 +695,9 @@ object V2RayServiceManager {
          */
         override fun onReceive(ctx: Context?, intent: Intent?) {
             val serviceControl = serviceControl?.get() ?: return
-            when (intent?.getIntExtra("key", 0)) {
+            when (val key = intent?.getIntExtra("key", 0)) {
                 AppConfig.MSG_REGISTER_CLIENT -> {
-                    if (coreController.isRunning) {
+                    if (isLocalCoreRunning()) {
                         updateVpnState(VpnRuntimeState.CONNECTED, "register_client_core_running")
                         MessageUtil.sendMsg2UI(serviceControl.getService(), AppConfig.MSG_STATE_RUNNING, "")
                     } else {
@@ -676,7 +714,10 @@ object V2RayServiceManager {
                     updateVpnState(VpnRuntimeState.CONNECTING, "msg_state_start")
                 }
 
-                AppConfig.MSG_STATE_STOP -> {
+                AppConfig.MSG_STATE_STOP, AppConfig.MSG_STATE_USER_DISCONNECT -> {
+                    if (key == AppConfig.MSG_STATE_USER_DISCONNECT) {
+                        recordUserDisconnect(serviceControl.getService())
+                    }
                     Log.i(AppConfig.TAG, "StartCore-Manager: Stop service")
                     updateVpnState(VpnRuntimeState.DISCONNECTING, "msg_state_stop")
                     serviceControl.stopService()

@@ -6,6 +6,14 @@ import org.junit.Test
 
 class SkryonVpnConnectionIntentTest {
     @Test
+    fun `system foreground recovery requires all user permissions`() {
+        assertTrue(shouldAwaitAuthenticatedSystemStart(true, true, true))
+        assertFalse(shouldAwaitAuthenticatedSystemStart(false, true, true))
+        assertFalse(shouldAwaitAuthenticatedSystemStart(true, false, true))
+        assertFalse(shouldAwaitAuthenticatedSystemStart(true, true, false))
+    }
+
+    @Test
     fun `user manually stopped VPN never auto reconnects after wifi returns`() {
         assertFalse(shouldAutoReconnectVpn(
             enabled = true, userRequestedConnection = false,

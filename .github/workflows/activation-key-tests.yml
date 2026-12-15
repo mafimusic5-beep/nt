@@ -3,6 +3,8 @@ name: Activation key lifecycle tests
 on:
   push:
     paths:
+      - 'tools/android-qa/**'
+      - 'app/src/androidTest/**'
       - 'orchestrator/**'
       - 'emery vpn orchestrator/**'
       - 'app/src/main/java/com/v2ray/ang/ui/premium/**'
@@ -18,6 +20,8 @@ on:
       - '.github/workflows/activation-key-tests.yml'
   pull_request:
     paths:
+      - 'tools/android-qa/**'
+      - 'app/src/androidTest/**'
       - 'orchestrator/**'
       - 'emery vpn orchestrator/**'
       - 'app/src/main/java/com/v2ray/ang/ui/premium/**'
@@ -36,6 +40,28 @@ permissions:
   contents: read
 
 jobs:
+  published-android-update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [android, android-tv]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          show-progress: false
+      - name: Verify the published signed manifest and APK
+        env:
+          SKRYON_UPDATE_CHANNEL: ${{ matrix.channel }}
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          build_tools=$(find "$sdk_root/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          test -x "$build_tools/apksigner"
+          test -x "$build_tools/aapt"
+          python3 tools/android-qa/verify_published_channel.py "$SKRYON_UPDATE_CHANNEL" "$build_tools"
+
   modern-backend:
     runs-on: ubuntu-latest
     defaults:
@@ -117,9 +143,191 @@ jobs:
         run: chmod +x gradlew
       - name: Verify signed protocol version
         run: |
-          grep -F 'val appVersionCode = 718' app/build.gradle.kts
-          grep -F 'versionName = "2.0.18"' app/build.gradle.kts
-      - name: Assemble Playstore debug
-        run: ./gradlew :app:assemblePlaystoreDebug --no-daemon --stacktrace
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          gradle = Path("app/build.gradle.kts").read_text()
+          code = re.search(r'(?m)^\s*val appVersionCode\s*=\s*(\d+)\s*$', gradle)
+          name = re.search(r'(?m)^\s*versionName\s*=\s*"(\d+\.\d+\.\d+(?:-qa)?)"\s*$', gradle)
+          signed_code = re.search(
+              r'buildConfigField\(\s*"int"\s*,\s*"SKRYON_VERSION_CODE"\s*,\s*appVersionCode\.toString\(\)\s*\)',
+              gradle,
+          )
+          if not code or int(code.group(1)) < 718 or not name:
+              raise SystemExit("Invalid Android build version or protocol code below 718")
+          if not re.search(r'(?m)^\s*versionCode\s*=\s*appVersionCode\s*$', gradle) or not signed_code:
+              raise SystemExit("Android package and signed protocol must share appVersionCode")
+          print(f"Android {name.group(1)}, signed protocol {code.group(1)}")
+          PY
+      - name: Assemble Playstore debug and instrumentation tests
+        run: ./gradlew :app:assemblePlaystoreDebug :app:assemblePlaystoreDebugAndroidTest --no-daemon --stacktrace
       - name: Run Playstore debug unit tests
         run: ./gradlew :app:testPlaystoreDebugUnitTest --no-daemon --stacktrace
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: orchestrator/requirements.txt
+      - name: Install isolated acceptance fixture dependencies
+        run: python3 -m pip install --quiet -r orchestrator/requirements.txt
+      - name: Verify update signatures and background TUN on Android and TV
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$sdk_root"
+          export PATH="$sdk_root/platform-tools:$sdk_root/emulator:$PATH"
+          for sdk_bin in "$sdk_root"/cmdline-tools/latest/bin "$sdk_root"/cmdline-tools/*/bin; do
+            if [[ -x "$sdk_bin/sdkmanager" && -x "$sdk_bin/avdmanager" ]]; then
+              export PATH="$sdk_bin:$PATH"
+              break
+            fi
+          done
+          command -v sdkmanager avdmanager adb emulator
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/skryon-acceptance-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          adb start-server
+          test -s "$HOME/.android/adbkey.pub"
+          emulator_pid=
+          address_failed=0
+          export SKRYON_QA_UPSTREAM_DNS
+          SKRYON_QA_UPSTREAM_DNS=$(awk '/^nameserver / && $2 ~ /^[0-9.]+$/ {print $2; exit}' /etc/resolv.conf)
+          test -n "$SKRYON_QA_UPSTREAM_DNS"
+          # The emulator presents its selected DNS as 10.0.2.3. Redirect the
+          # dedicated runner-only address to an unprivileged fixture listener.
+          sudo ip address add 192.0.2.53/32 dev lo
+          sudo iptables -t nat -A OUTPUT -o lo -d 192.0.2.53 -p udp --dport 53 -j REDIRECT --to-ports 18103
+          cleanup_avd() {
+            if [[ -n "$emulator_pid" ]]; then
+              timeout 10s adb -s "$serial" logcat -d -s SkryonTvTest:I || true
+              timeout 10s adb -s "$serial" emu kill || true
+              kill "$emulator_pid" 2>/dev/null || true
+              wait "$emulator_pid" 2>/dev/null || true
+            fi
+          }
+          python3 -u tools/android-qa/pre_release_fixture.py > "$RUNNER_TEMP/skryon-acceptance-fixture.log" 2>&1 &
+          fixture_pid=$!
+          cleanup() {
+            cleanup_avd
+            kill "$fixture_pid" 2>/dev/null || true
+            wait "$fixture_pid" 2>/dev/null || true
+            cat "$RUNNER_TEMP/skryon-acceptance-fixture.log"
+            sudo iptables -t nat -D OUTPUT -o lo -d 192.0.2.53 -p udp --dport 53 -j REDIRECT --to-ports 18103 || true
+            sudo ip address del 192.0.2.53/32 dev lo || true
+          }
+          trap cleanup EXIT
+          for attempt in {1..30}; do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:18102/health > /dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent --max-time 2 http://127.0.0.1:18102/health
+          python3 - <<'PY'
+          import socket
+
+          query = bytes.fromhex("015301000001000000000000") + b"\x0cfixture-host\x09skryon-qa\x04test\x00\x00\x01\x00\x01"
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+              client.settimeout(3)
+              client.sendto(query, ("192.0.2.53", 53))
+              data, _ = client.recvfrom(1024)
+              assert data[:2] == b"\x01\x53" and data[-4:] == socket.inet_aton("10.0.2.2")
+          PY
+          for image_type in google_apis android-tv; do
+            image="system-images;android-36;$image_type;x86_64"
+            sdkmanager --install "$image"
+            avd_name="skryon-ci-$image_type"
+            port=5556
+            if [[ "$image_type" == android-tv ]]; then port=5558; fi
+            serial="emulator-$port"
+            printf 'no\n' | avdmanager create avd --force --name "$avd_name" --package "$image"
+            echo "Starting acceptance emulator for $image_type on $serial"
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+            emulator -accel-check
+            emulator_args=()
+            if [[ "$image_type" == android-tv ]]; then
+              emulator_args=(-qemu -qmp tcp:127.0.0.1:45570,server=on,wait=off)
+            fi
+            emulator -avd "$avd_name" -port "$port" -no-window -no-audio -no-snapshot \
+              -memory 2048 -gpu swiftshader -accel on -dns-server 192.0.2.53 "${emulator_args[@]}" > "$RUNNER_TEMP/skryon-emulator.log" 2>&1 &
+            emulator_pid=$!
+            booted=false
+            boot_deadline=$((SECONDS + 240))
+            while (( SECONDS < boot_deadline )); do
+              if ! kill -0 "$emulator_pid" 2>/dev/null; then break; fi
+              if [[ "$(timeout 5s adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+                booted=true
+                break
+              fi
+              sleep 2
+            done
+            if [[ "$booted" != true ]]; then
+              tail -n 60 "$RUNNER_TEMP/skryon-emulator.log"
+              exit 1
+            fi
+            if [[ "$image_type" == android-tv ]]; then
+              adb -s "$serial" shell pm has-feature android.software.leanback | tr -d '\r' | grep -Fx true
+            fi
+            adb -s "$serial" install app/build/outputs/apk/playstore/debug/app-playstore-universal-debug.apk
+            adb -s "$serial" install app/build/outputs/apk/androidTest/playstore/debug/app-playstore-debug-androidTest.apk
+            timeout 90s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.update.SignedChannelTest \
+              com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-signed-tests.log"
+            grep -F 'OK (3 tests)' "$RUNNER_TEMP/skryon-signed-tests.log"
+            # Consent for the disposable test guest only.
+            adb -s "$serial" shell appops set com.skryon.shield ACTIVATE_VPN allow
+            timeout 240s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
+              -e tvStreamFixture 1 -e soakSeconds 120 com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
+              | tee "$RUNNER_TEMP/skryon-tun-tests.log"
+            grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-tun-tests.log"
+            for stop_control in notification manager runtime; do
+              timeout 90s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
+                -e tvStreamFixture 1 -e stopControl "$stop_control" com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
+                | tee "$RUNNER_TEMP/skryon-stop-tests.log"
+              grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-stop-tests.log"
+            done
+            timeout 90s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.security.SignedLeaseAcceptanceTest \
+              -e signedFixturePort 18102 com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner \
+              | tee "$RUNNER_TEMP/skryon-lease-tests.log"
+            grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-lease-tests.log"
+            network_fixture=handoff
+            if [[ "$image_type" == android-tv ]]; then network_fixture=capture; fi
+            address_fixture=phone
+            if [[ "$image_type" == android-tv ]]; then address_fixture=tv; fi
+            adb -s "$serial" push tools/android-qa/probe-capture.sh /data/local/tmp/skryon-probe-capture.sh
+            # Keep this disposable guest on plain system DNS so the isolated
+            # resolver can positively identify every audit question it receives.
+            adb -s "$serial" shell settings put global private_dns_mode off
+            adb -s "$serial" shell ip -6 route show table all
+            adb -s "$serial" shell dumpsys connectivity | awk '/DnsAddresses/ {print substr($0, 1, 900) }' | head -20 || true
+            if ! timeout 180s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
+              -e tvStreamFixture 1 -e networkFixture "$network_fixture" -e hostFixturePort 18100 -e auditPort 18101 -e fixtureApiPort 18102 \
+              -e addressFixture "$address_fixture" -e ipv6AuditHost fec0::2 \
+              com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-network-tests.log" ||
+              ! grep -F 'OK (1 test)' "$RUNNER_TEMP/skryon-network-tests.log"; then
+              address_failed=1
+            fi
+            adb -s "$serial" logcat -d -s SkryonTvTest:I | grep -E 'HANDOFF |CAPTURE_AUDIT |DNS_|IPV6_' || true
+            for phase in before after; do
+              grep -Fx "DNS_MARKER $phase-dns-$address_fixture type=1" "$RUNNER_TEMP/skryon-acceptance-fixture.log" || address_failed=1
+              grep -Fx "TCP_MARKER $phase-dns-$address_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log" || address_failed=1
+              grep -Fx "TCP_MARKER $phase-ipv6-$address_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log" || address_failed=1
+            done
+            if grep -E "^(DNS_MARKER blocked-dns|TCP_MARKER blocked-(dns|ipv6))-$address_fixture( |$)" "$RUNNER_TEMP/skryon-acceptance-fixture.log"; then
+              echo 'A captured system DNS or IPv6 probe reached the underlay directly'
+              address_failed=1
+            fi
+            grep -Fx "TCP_MARKER direct-tcp-$network_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log"
+            grep -Fx "UDP_MARKER direct-udp-$network_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log"
+            if grep -E '^(TCP|UDP)_MARKER routed-' "$RUNNER_TEMP/skryon-acceptance-fixture.log"; then
+              echo 'Captured shell UID sent a packet directly to the host fixture'
+              exit 1
+            fi
+            if [[ "$image_type" == android-tv ]]; then
+              timeout 9m python3 tools/android-qa/verify_tv_ethernet_recovery.py --serial "$serial" --qmp-port 45570
+            fi
+            cleanup_avd
+            emulator_pid=
+            avdmanager delete avd --name "$avd_name"
+          done
+          test "$address_failed" -eq 0

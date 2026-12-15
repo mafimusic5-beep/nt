@@ -48,10 +48,25 @@ class VpnTunnelRetentionPolicyTest {
 
     @Test
     fun uiRecreationKeepsLiveTunInsteadOfAcquiringAnotherSession() {
-        assertTrue(shouldResumeExistingVpnTunnel(true, true, false))
-        assertFalse(shouldResumeExistingVpnTunnel(false, true, false))
-        assertFalse(shouldResumeExistingVpnTunnel(true, false, false))
-        assertFalse(shouldResumeExistingVpnTunnel(true, true, true))
+        assertTrue(shouldResumeExistingVpnTunnel(true, true, false, true, true, false))
+        assertTrue(shouldResumeExistingVpnTunnel(true, true, false, null, true, false))
+        assertFalse(shouldResumeExistingVpnTunnel(false, true, false, null, false, false))
+        assertFalse(shouldResumeExistingVpnTunnel(true, false, false, true, true, true))
+        assertFalse(shouldResumeExistingVpnTunnel(true, true, true, true, true, true))
+    }
+
+    @Test
+    fun forceKilledDaemonCannotBeResumedUsingPersistedHeartbeatAlone() {
+        assertFalse(shouldResumeExistingVpnTunnel(true, true, false, null, false, false))
+        assertFalse(shouldResumeExistingVpnTunnel(true, true, false, null, null, false))
+        assertFalse(shouldResumeExistingVpnTunnel(true, true, false, false, true, false))
+    }
+
+    @Test
+    fun liveDaemonSurvivesHiddenTunAndLossOfInternet() {
+        assertTrue(shouldResumeExistingVpnTunnel(true, true, false, true, false, false))
+        assertTrue(shouldResumeExistingVpnTunnel(true, true, false, null, false, true))
+        assertTrue(shouldResumeExistingVpnTunnel(false, true, false, true, null, false))
     }
 
     @Test

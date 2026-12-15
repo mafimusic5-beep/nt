@@ -16,12 +16,15 @@ import java.security.cert.X509Certificate
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 
 class DeviceBoundVlessProxy(
+    private val lowRam: Boolean = false,
     private val protectSocket: (Socket) -> Boolean,
 ) : Closeable {
 
@@ -47,7 +50,10 @@ class DeviceBoundVlessProxy(
         val gatewayAddress: InetAddress,
     )
 
-    private val executor: ExecutorService = Executors.newCachedThreadPool()
+    private val executor: ExecutorService = ThreadPoolExecutor(
+        0, Int.MAX_VALUE, if (lowRam) 5L else 60L,
+        TimeUnit.SECONDS, SynchronousQueue<Runnable>(),
+    )
     private val openSockets = Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
     @Volatile
     private var running = false
@@ -255,7 +261,7 @@ class DeviceBoundVlessProxy(
     override fun close() = stop()
 
     private fun copy(input: InputStream, output: java.io.OutputStream) {
-        val buffer = ByteArray(64 * 1024)
+        val buffer = ByteArray((if (lowRam) 16 else 64) * 1024)
         while (running) {
             val count = input.read(buffer)
             if (count < 0) {

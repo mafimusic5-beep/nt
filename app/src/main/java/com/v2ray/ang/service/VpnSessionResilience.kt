@@ -65,3 +65,13 @@ internal fun vpnImportFingerprint(preparedImportText: String): String =
     MessageDigest.getInstance("SHA-256")
         .digest(preparedImportText.trim().toByteArray(Charsets.UTF_8))
         .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+
+
+/**
+ * Start signed renewals every 15 seconds, including the time spent in the
+ * previous request. Failed calls get a three-second pause, not a busy loop.
+ * This only changes renewal cadence, never the server's authorization rules.
+ */
+internal fun vpnNextHeartbeatDelayMs(requestDurationMs: Long, successful: Boolean): Long =
+    if (successful) (15_000L - requestDurationMs.coerceIn(0L, 15_000L)).coerceAtLeast(2_000L)
+    else 3_000L

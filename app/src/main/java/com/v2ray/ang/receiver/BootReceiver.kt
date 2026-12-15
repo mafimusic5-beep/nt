@@ -20,7 +20,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
         Log.i(AppConfig.TAG, "BootReceiver received: ${intent?.action}")
 
-        if (context == null || intent?.action != Intent.ACTION_BOOT_COMPLETED) {
+        if (context == null || intent?.action !in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)) {
             Log.w(AppConfig.TAG, "BootReceiver: Invalid context or action")
             return
         }
@@ -40,6 +40,7 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
         if (premiumProfile == null) {
+            if (intent?.action == Intent.ACTION_MY_PACKAGE_REPLACED) return
             val selectedGuid = MmkvManager.getSelectServer()
             if (selectedGuid.isNullOrEmpty()) {
                 Log.w(AppConfig.TAG, "BootReceiver: No server selected")

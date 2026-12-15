@@ -5,6 +5,20 @@ import org.junit.Test
 
 class VpnSessionFastRecoveryTest {
     @Test
+    fun signedRenewalCadenceIncludesRequestTime() {
+        assertEquals(15_000L, vpnNextHeartbeatDelayMs(0, true))
+        assertEquals(5_000L, vpnNextHeartbeatDelayMs(10_000L, true))
+        assertEquals(2_000L, vpnNextHeartbeatDelayMs(20_000L, true))
+        assertEquals(15_000L, vpnNextHeartbeatDelayMs(-1, true))
+    }
+
+    @Test
+    fun failedRenewalRetriesWithBoundedPause() {
+        assertEquals(3_000L, vpnNextHeartbeatDelayMs(0, false))
+        assertEquals(3_000L, vpnNextHeartbeatDelayMs(10_000L, false))
+    }
+
+    @Test
     fun firstLeaseCheckIsNotDelayed() {
         assertEquals(
             0L,

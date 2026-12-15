@@ -30,14 +30,16 @@ internal object RegionalPolicyManager {
     fun isRussiaModeEnabled(): Boolean = readMode() == RegionalPolicyMode.Russia
 
     suspend fun apply(context: Context, mode: RegionalPolicyMode): Result<Unit> = runCatching {
-        configureClientRouting(context.applicationContext, mode)
+        configureClientRouting(context.applicationContext)
+        check(MmkvManager.encodeSettings(AppConfig.PREF_REGIONAL_POLICY_MODE, mode.storageValue))
     }
 
+    fun connectionPolicy(): String = (readMode() ?: RegionalPolicyMode.International).storageValue
+
     suspend fun prepareForConnection(context: Context): Result<Unit> = runCatching {
-        val mode = readMode() ?: RegionalPolicyMode.International
-        // The server-side policy is applied atomically with the short-lived VPN
-        // session assignment. Before connection we only persist local routing state.
-        configureClientRouting(context.applicationContext, mode)
+        // Only explicit policy changes write the selected mode. A connection
+        // preparing local routes must not write back a superseded selection.
+        configureClientRouting(context.applicationContext)
     }
 
     fun isPolicyReadyForServiceStart(context: Context): Boolean {
@@ -46,11 +48,10 @@ internal object RegionalPolicyManager {
         return true
     }
 
-    private fun configureClientRouting(context: Context, mode: RegionalPolicyMode) {
+    private fun configureClientRouting(context: Context) {
         SettingsManager.resetRoutingRulesetsFromPresets(
             context.applicationContext,
             ROUTING_PRESET_GLOBAL,
         )
-        MmkvManager.encodeSettings(AppConfig.PREF_REGIONAL_POLICY_MODE, mode.storageValue)
     }
 }

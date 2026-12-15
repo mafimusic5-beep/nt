@@ -42,26 +42,41 @@ object EmeryBackendClient {
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .preventDeviceProofReplay()
         .build()
 
     // Region directory requests are deliberately cheap and bounded: a
     // slow backend must never freeze the picker for the global API timeout.
     // This client is only used for the public, idempotent region GET.
     private val regionsClient = client.newBuilder()
-        .connectTimeout(2, TimeUnit.SECONDS)
-        .readTimeout(3, TimeUnit.SECONDS)
-        .callTimeout(3, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
+        // Cold TV Wi-Fi/DNS/TLS startup can exceed three seconds even when
+        // the next request completes in milliseconds. Allow one cold start.
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    // Boot auto-connect must not monopolize its single worker mutex for
+    // 30 seconds while TV Wi-Fi is still obtaining real internet access.
+    // Device proof and complete inventory validation remain identical.
+    private val autoConnectProfileClient = client.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
         .build()
 
     // Heartbeats must not hold the network-change recovery loop for the
     // general API's 30-second read timeout when the physical link drops.
     // Retry/lease reacquisition is owned by the service, not by OkHttp.
     private val heartbeatClient = client.newBuilder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(7, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
+        // Signed POSTs must be retried by the service with a fresh nonce.
         .retryOnConnectionFailure(false)
         .build()
 
@@ -81,6 +96,7 @@ object EmeryBackendClient {
             .header("X-Emery-Device-Id", proof.deviceId)
             .header("X-Emery-Timestamp", proof.timestampMillis)
             .header("X-Emery-Nonce", proof.nonce)
+            .singleUseDeviceProof()
             .header("X-Emery-Signature", proof.signatureBase64)
             .header("X-Emery-Signature-Algorithm", proof.signatureAlgorithm)
             .header(AppConfig.SKRYON_APP_VERSION_HEADER, BuildConfig.SKRYON_VERSION_CODE.toString())
@@ -97,6 +113,7 @@ object EmeryBackendClient {
             .header("X-Emery-Device-Id", proof.deviceId)
             .header("X-Emery-Timestamp", proof.timestampMillis)
             .header("X-Emery-Nonce", proof.nonce)
+            .singleUseDeviceProof()
             .header("X-Emery-Signature", proof.signatureBase64)
             .header("X-Emery-Signature-Algorithm", proof.signatureAlgorithm)
             .header(AppConfig.SKRYON_APP_VERSION_HEADER, BuildConfig.SKRYON_VERSION_CODE.toString())
@@ -125,6 +142,7 @@ object EmeryBackendClient {
     suspend fun fetchProfile(
         accessKey: String,
         requireDeviceInventory: Boolean = false,
+        fastRecovery: Boolean = false,
     ): Result<EmeryAccessProfile> = withContext(Dispatchers.IO) {
         val key = accessKey.trim()
         if (key.isEmpty()) return@withContext Result.failure(IllegalStateException("bad_request"))
@@ -134,7 +152,8 @@ object EmeryBackendClient {
             baseUrlOverride = PUBLIC_DEVICE_API_BASE_URL,
         )
         try {
-            client.newCall(request).execute().use { response ->
+            val httpClient = if (fastRecovery) autoConnectProfileClient else client
+            httpClient.newCall(request).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (response.code == 404 || response.code == 405) {
                     // Background boot recovery must never downgrade a strict
