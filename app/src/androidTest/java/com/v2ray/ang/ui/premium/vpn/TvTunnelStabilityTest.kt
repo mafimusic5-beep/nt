@@ -166,7 +166,8 @@ class TvTunnelStabilityTest {
 
         fun addressProbe(protocol: String, phase: String): String {
             val marker = "$phase-$protocol-$addressFixture"
-            return shell("sh /data/local/tmp/skryon-probe-capture.sh $protocol $marker 18104 $ipv6AuditHost")
+            val port = if (protocol == "dns") requireNotNull(auditPort) else 18104
+            return shell("sh /data/local/tmp/skryon-probe-capture.sh $protocol $marker $port $ipv6AuditHost")
         }
 
         fun auditCapturedTraffic(port: Int) {
@@ -229,7 +230,7 @@ class TvTunnelStabilityTest {
                     assertEquals("Test endpoint is unavailable inside TUN", 0, readStream().size)
                     auditCapturedTraffic(port)
                     if (addressFixture != null) {
-                        assertFalse("System DNS escaped the VPN", addressProbe("dns", "blocked").contains("198.18.0.53"))
+                        assertFalse("System DNS escaped the VPN", addressProbe("dns", "blocked").contains("ACK:blocked-dns-$addressFixture"))
                         assertFalse("IPv6 escaped the VPN", addressProbe("ipv6", "blocked").contains("ACK:blocked-ipv6-$addressFixture"))
                     }
                     assertEquals("Capture was lost during endpoint failure", initialTunnel, tunnel())
@@ -274,8 +275,8 @@ class TvTunnelStabilityTest {
                     val ipv6 = addressProbe("ipv6", "after")
                     Log.i("SkryonTvTest", "DNS_AFTER_OFF $addressFixture ${dns.lineSequence().firstOrNull()}")
                     Log.i("SkryonTvTest", "IPV6_AFTER_OFF $addressFixture $ipv6")
-                    assertTrue("The system resolver must work after OFF", dns.contains("198.18.0.53"))
                     assertEquals("IPv6 must work after OFF", "ACK:after-ipv6-$addressFixture", ipv6)
+                    assertEquals("The system resolver must work after OFF", "ACK:after-dns-$addressFixture", dns)
                 }
                 Log.i("SkryonTvTest", "CAPTURE_AUDIT $networkFixture completed")
                 return

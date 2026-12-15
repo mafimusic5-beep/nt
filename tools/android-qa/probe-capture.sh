@@ -7,7 +7,10 @@ case "$1" in
     (printf '%s' "$2"; sleep 1) | timeout 5 nc -w 3 "$4" "$3"
     exit $?
     ;;
-  dns) exec timeout 9 ping -4 -c 1 -W 1 "$2.skryon-qa.test" ;;
+  dns)
+    (printf '%s' "$2"; sleep 1) | timeout 9 nc -w 4 "$2.skryon-qa.test" "$3" 2>&1
+    exit $?
+    ;;
   *) exit 2 ;;
 esac
 

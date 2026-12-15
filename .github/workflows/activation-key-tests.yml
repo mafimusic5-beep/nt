@@ -224,6 +224,16 @@ jobs:
             sleep 1
           done
           curl --fail --silent --max-time 2 http://127.0.0.1:18102/health
+          python3 - <<'PY'
+          import socket
+
+          query = bytes.fromhex("015301000001000000000000") + b"\x0cfixture-host\x09skryon-qa\x04test\x00\x00\x01\x00\x01"
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+              client.settimeout(3)
+              client.sendto(query, ("192.0.2.53", 53))
+              data, _ = client.recvfrom(1024)
+              assert data[:2] == b"\x01\x53" and data[-4:] == socket.inet_aton("10.0.2.2")
+          PY
           for image_type in google_apis android-tv; do
             image="system-images;android-36;$image_type;x86_64"
             sdkmanager --install "$image"
@@ -285,7 +295,11 @@ jobs:
             address_fixture=phone
             if [[ "$image_type" == android-tv ]]; then address_fixture=tv; fi
             adb -s "$serial" push tools/android-qa/probe-capture.sh /data/local/tmp/skryon-probe-capture.sh
+            # Keep this disposable guest on plain system DNS so the isolated
+            # resolver can positively identify every audit question it receives.
+            adb -s "$serial" shell settings put global private_dns_mode off
             adb -s "$serial" shell ip -6 route show table all
+            adb -s "$serial" shell dumpsys connectivity | awk '/DnsAddresses/ {print substr($0, 1, 900) }' | head -20 || true
             if ! timeout 180s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \
               -e tvStreamFixture 1 -e networkFixture "$network_fixture" -e hostFixturePort 18100 -e auditPort 18101 -e fixtureApiPort 18102 \
               -e addressFixture "$address_fixture" -e ipv6AuditHost fec0::2 \
@@ -296,9 +310,10 @@ jobs:
             adb -s "$serial" logcat -d -s SkryonTvTest:I | grep -E 'HANDOFF |CAPTURE_AUDIT |DNS_|IPV6_' || true
             for phase in before after; do
               grep -Fx "DNS_MARKER $phase-dns-$address_fixture type=1" "$RUNNER_TEMP/skryon-acceptance-fixture.log" || address_failed=1
+              grep -Fx "TCP_MARKER $phase-dns-$address_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log" || address_failed=1
               grep -Fx "TCP_MARKER $phase-ipv6-$address_fixture" "$RUNNER_TEMP/skryon-acceptance-fixture.log" || address_failed=1
             done
-            if grep -E "^(DNS_MARKER blocked-dns|TCP_MARKER blocked-ipv6)-$address_fixture( |$)" "$RUNNER_TEMP/skryon-acceptance-fixture.log"; then
+            if grep -E "^(DNS_MARKER blocked-dns|TCP_MARKER blocked-(dns|ipv6))-$address_fixture( |$)" "$RUNNER_TEMP/skryon-acceptance-fixture.log"; then
               echo 'A captured system DNS or IPv6 probe reached the underlay directly'
               address_failed=1
             fi

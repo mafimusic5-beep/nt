@@ -40,8 +40,10 @@ def verify_signature(directory, message, signature):
 def verify_channel(channel, build_tools, directory):
     with request(f"{HOST}/{channel}/latest") as response:
         raw = response.read(12289)
+        if response.status == 204 and not raw:
+            raise ValueError(f"{channel}: HTTP 204, no signed offer available for the package audit")
         if response.status != 200 or len(raw) > 12288:
-            raise ValueError("unexpected update manifest response")
+            raise ValueError(f"{channel}: unexpected update manifest response, HTTP {response.status}")
     offer = json.loads(raw)
     code, version, digest, url = (
         offer[key] for key in ("versionCode", "version", "sha256", "downloadUrl")

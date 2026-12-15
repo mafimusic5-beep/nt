@@ -79,7 +79,7 @@ class DNSAudit(socketserver.BaseRequestHandler):
         # measures resolver transport and has no dependency on an ICMP reply.
         answer = b""
         if (qtype, qclass) == (1, 1):
-            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 0, 4) + socket.inet_aton("198.18.0.53")
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 0, 4) + socket.inet_aton("10.0.2.2")
         header = packet[:2] + struct.pack("!HHHHH", 0x8180, 1, bool(answer), 0, 0)
         listener.sendto(header + packet[12:index + 5] + answer, self.client_address)
 
