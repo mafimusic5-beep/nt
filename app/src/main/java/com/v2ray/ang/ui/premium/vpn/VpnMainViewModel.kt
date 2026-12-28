@@ -512,9 +512,10 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
                     revision = knownRevision,
                 )
                 if (!isActive) return@launch
-                // A connect may have started while the HTTP sync was in flight.
+                // A connect or a change of subscription can supersede an in-flight sync.
                 // Never replace the selected profile or clear its session mid-connect.
                 if (
+                    code != savedActivationCode() ||
                     _uiState.value.connectionState != VpnConnectionState.Disconnected ||
                     MmkvManager.decodeSettingsString(SKRYON_VPN_SESSION_ID_PREF, "").orEmpty().isNotBlank()
                 ) {
@@ -537,7 +538,7 @@ class VpnMainViewModel(application: Application) : AndroidViewModel(application)
                     delay(CONFIG_SYNC_RETRY_DELAY_MS)
                     continue
                 }
-                if (result.config.isBlank()) {
+                if (result.reason == "no_server" && result.config.isBlank()) {
                     removeSyncedSkryonConfig("Сервер удалён администратором")
                 } else {
                     applySyncedSkryonConfig(result.config, result.serverId)

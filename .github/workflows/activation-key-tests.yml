@@ -274,6 +274,9 @@ jobs:
             timeout 90s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.update.SignedChannelTest \
               com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-signed-tests.log"
             grep -F 'OK (3 tests)' "$RUNNER_TEMP/skryon-signed-tests.log"
+            timeout 90s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.security.SyncSnapshotTest \
+              com.skryon.shield.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/skryon-sync-tests.log"
+            grep -F 'OK (3 tests)' "$RUNNER_TEMP/skryon-sync-tests.log"
             # Consent for the disposable test guest only.
             adb -s "$serial" shell appops set com.skryon.shield ACTIVATE_VPN allow
             timeout 240s adb -s "$serial" shell am instrument -w -e class com.v2ray.ang.ui.premium.vpn.TvTunnelStabilityTest \

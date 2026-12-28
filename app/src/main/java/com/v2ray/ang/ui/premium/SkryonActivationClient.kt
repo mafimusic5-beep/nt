@@ -481,27 +481,41 @@ internal suspend fun syncSkryonConfig(
                 )
             }
 
-            val server = json.optJSONObject("server")
-            val config = server?.optString("config")?.trim().orEmpty()
-            if (config.isNotBlank() && !config.startsWith("vless://")) {
-                return@withContext SkryonConfigSyncResult(
-                    ok = false,
-                    error = "Конфиг сервера повреждён",
-                )
-            }
-
-            SkryonConfigSyncResult(
-                ok = true,
-                changed = json.optBoolean("changed", false),
-                config = config,
-                serverId = server?.optLong("id", -1L) ?: -1L,
-                revision = json.optLong("revision", revision),
-                reason = json.optString("reason").ifBlank { if (server == null) "no_server" else "" },
-            )
+            parseSyncSnapshot(json)
         }
     } catch (_: Exception) {
         SkryonConfigSyncResult(ok = false, error = "Нет соединения с сервером")
     }
+}
+
+// A missing field or malformed assignment is not an authoritative deletion.
+// Only an explicit null in a complete snapshot may remove the saved server.
+internal fun parseSyncSnapshot(json: JSONObject): SkryonConfigSyncResult {
+    val invalid = SkryonConfigSyncResult(ok = false, error = "Некорректный ответ синхронизации")
+    if (json.opt("ok") != true || !json.has("server")) return invalid
+    val revision = when (val value = json.opt("revision")) {
+        is Long -> value
+        is Int -> value.toLong()
+        else -> return invalid
+    }
+    val changed = json.opt("changed") as? Boolean ?: return invalid
+    val reason = json.optString("reason")
+    if (json.isNull("server")) {
+        if (reason == "session_inactive") {
+            return SkryonConfigSyncResult(ok = true, revision = revision, reason = reason)
+        }
+        if (revision < 0 || (reason.isNotEmpty() && reason != "no_server")) return invalid
+        return SkryonConfigSyncResult(ok = true, changed = changed, revision = revision, reason = "no_server")
+    }
+
+    val server = json.optJSONObject("server") ?: return invalid
+    val config = server.optString("config").trim()
+    val id = server.optLong("id", -1L)
+    if (revision < 0 || id <= 0 || !config.startsWith("vless://") || config.length == 8) return invalid
+    return SkryonConfigSyncResult(
+        ok = true, changed = changed, config = config, serverId = id,
+        revision = revision, reason = reason,
+    )
 }
 
 internal fun saveActivatedSkryonConfig(config: String): String {
