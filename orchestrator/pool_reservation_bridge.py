@@ -286,7 +286,14 @@ def refresh_stored_assignment(
         and node_id is not None
         and int(stored.get('pool_node_id') or 0) != int(node_id)
     ):
-        release_assignment(int(stored.get('pool_assignment_id') or 0))
+        try:
+            release_assignment(int(stored.get('pool_assignment_id') or 0))
+        except PoolBridgeError as error:
+            # Deleting a node can remove its assignments before the legacy
+            # device mapping is cleared. A missing assignment is already gone;
+            # other release failures must still prevent a second reservation.
+            if error.reason != 'assignment_not_found':
+                raise
         clear_device_pool_assignment(entitlement['code'], device_id)
         stored = None
 
