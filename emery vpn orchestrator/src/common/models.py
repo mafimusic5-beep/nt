@@ -35,6 +35,8 @@ class Plan(Base):
 
 class VpnNode(Base):
     __tablename__ = "vpn_nodes"
+    # External device mappings can outlive a deleted node.
+    __table_args__ = {"sqlite_autoincrement": True}
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     region_code: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -122,6 +124,7 @@ class VpnAssignment(Base):
     __table_args__ = (
         UniqueConstraint("subject_type", "subject_key", name="uq_vpn_assignment_subject"),
         UniqueConstraint("node_id", "client_port", name="uq_vpn_assignment_node_port"),
+        {"sqlite_autoincrement": True},
     )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     subject_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)

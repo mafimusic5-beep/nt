@@ -30,6 +30,7 @@ _VALID_TRAFFIC_POLICIES = {'international', 'russia'}
 class PoolBridgeError(RuntimeError):
     reason: str
     status_code: int = 503
+    upstream_status: int | None = None
 
     def __str__(self) -> str:
         return self.reason
@@ -89,7 +90,7 @@ def _request(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     if response.status_code >= 400:
         detail = _error_detail(response)
         status = 409 if response.status_code == 409 else 403 if response.status_code == 403 else 503
-        raise PoolBridgeError(detail, status)
+        raise PoolBridgeError(detail, status, upstream_status=response.status_code)
     try:
         result = response.json()
     except ValueError as exc:
@@ -292,7 +293,7 @@ def refresh_stored_assignment(
             # Deleting a node can remove its assignments before the legacy
             # device mapping is cleared. A missing assignment is already gone;
             # other release failures must still prevent a second reservation.
-            if error.reason != 'assignment_not_found':
+            if error.upstream_status != 404 or error.reason != 'assignment_not_found':
                 raise
         clear_device_pool_assignment(entitlement['code'], device_id)
         stored = None
