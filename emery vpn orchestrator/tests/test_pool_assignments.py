@@ -240,3 +240,42 @@ def test_unconfirmed_assignment_is_revoked_and_can_be_renewed(db_session, monkey
     assert renewed.config_revision == 2
     assert renewed.config != prepared.config
     assert db_session.get(VpnNode, node.id).current_clients == 1
+
+
+def test_replacement_does_not_inherit_deleted_node_id(db_session):
+    from src.backend.services.admin_node_delete_service import AdminNodeDeleteService
+
+    keep_id = add_node(db_session).id
+    removed_id = add_node(db_session).id
+    AdminNodeDeleteService(db_session).delete(removed_id)
+    db_session.close()
+    replacement = add_node(db_session)
+    assert db_session.get(VpnNode, keep_id) is not None
+    assert replacement.id > removed_id
+
+
+def test_stale_release_after_node_deletion_cannot_revoke_another_device(db_session):
+    from src.backend.schemas.pool_bridge import PoolReservationReleaseRequest
+    from src.backend.services.admin_node_delete_service import AdminNodeDeleteService
+
+    transport = FakeCredentialTransport()
+    service = PoolAssignmentService(db_session, transport)
+    original_id = add_node(db_session).id
+    first = service.prepare(request("a"))
+    stale = PoolReservationReleaseRequest(assignment_id=first.assignment_id)
+    service.release(stale)
+    AdminNodeDeleteService(db_session).delete(original_id)
+    db_session.close()
+    node = add_node(db_session)
+    second = service.prepare(request("b"))
+    service.confirm(PoolReservationConfirmRequest(
+        assignment_id=second.assignment_id, confirmation_token=second.confirmation_token
+    ))
+    transport.removed.clear()
+    with pytest.raises(HTTPException) as exc:
+        service.release(stale)
+    assert exc.value.status_code == 404
+    assert exc.value.detail == "assignment_not_found"
+    assert transport.removed == []
+    assert db_session.get(VpnAssignment, second.assignment_id).status == "active"
+    assert db_session.get(VpnNode, node.id).current_clients == 1

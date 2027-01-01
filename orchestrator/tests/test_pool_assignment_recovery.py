@@ -74,6 +74,9 @@ class TestDeletedNodeRecovery(unittest.TestCase):
     def test_other_release_failures_leave_mapping_in_place(self):
         for status, reason in [
             (403, 'not_authorized'),
+            (403, 'assignment_not_found'),
+            (500, 'assignment_not_found'),
+            (404, 'unknown_route'),
             (409, 'assignment_maintenance_in_progress'),
             (503, 'pool_backend_unreachable'),
         ]:
