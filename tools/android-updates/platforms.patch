@@ -1,0 +1,498 @@
+--- a/tools/WindowsUpdateApi/ecdsa-publisher-staged/tg_release_routes.py
++++ b/tools/WindowsUpdateApi/ecdsa-publisher-staged/tg_release_routes.py
+@@ -27,9 +27,15 @@
+     Path(os.getenv('SKRYON_UPDATE_STORE', '/var/lib/skryon-updates')),
+     enabled=os.getenv('SKRYON_RELEASE_PUBLISH_ENABLED', '0').lower() in ('1','true','yes','on'),
+ )
++_STORES = {"release": _STORE}
++for prefix, channel in (("mobile", "android"), ("tv", "android-tv")):
++    flag = "SKRYON_" + channel.upper().replace("-", "_") + "_PUBLISH_ENABLED"
++    _STORES[prefix] = ReleaseStore(_STORE.staging / channel, _STORE.update_store / channel,
++                                   enabled=os.getenv(flag, "0").lower() in ("1", "true", "yes", "on"), channel=channel)
++
+ _MUTEX = asyncio.Lock()
+ # Confirmation token expiry is intentionally memory-only: restart invalidates approvals.
+-_PENDING: dict[tuple[int, str], tuple[str, float]] = {}
++_PENDING: dict[tuple[int, str, str], tuple[str, float]] = {}
+ 
+ 
+ def _private_admin(message: Message) -> bool:
+@@ -42,18 +48,18 @@
+                 query.message.chat.type == 'private')
+ 
+ 
+-def _keyboard(sha: str, *, ready: bool = False) -> InlineKeyboardMarkup:
++def _keyboard(sha: str, route: str, *, ready: bool = False) -> InlineKeyboardMarkup:
+     prefix = sha[:24]
+-    rows = [[InlineKeyboardButton(text='Проверить файлы', callback_data=f'release:check:{prefix}')]]
+-    if ready and _STORE.enabled:
+-        rows.append([InlineKeyboardButton(text='Выпустить обновление', callback_data=f'release:publish:{prefix}')])
++    rows = [[InlineKeyboardButton(text='Проверить файлы', callback_data=f'{route}:check:{prefix}')]]
++    if ready and _STORES[route].enabled:
++        rows.append([InlineKeyboardButton(text='Выпустить обновление', callback_data=f'{route}:publish:{prefix}')])
+     return InlineKeyboardMarkup(inline_keyboard=rows)
+ 
+ 
+-def _resolve_digest(prefix: str) -> str:
++def _resolve_digest(prefix: str, store: ReleaseStore) -> str:
+     if not re.fullmatch('[0-9a-f]{24}', prefix):
+         raise ReleaseError('Invalid release token')
+-    matches = [entry.name for entry in _STORE.staging.glob(prefix + '*')
++    matches = [entry.name for entry in store.staging.glob(prefix + '*')
+                if entry.is_dir() and re.fullmatch('[0-9a-f]{64}', entry.name)]
+     if len(matches) != 1:
+         raise ReleaseError('Release missing or ambiguous; upload manifest again')
+@@ -64,13 +70,13 @@
+     if not _private_admin(message):
+         return
+     await message.answer(
+-        'Релизы Skryon для Windows\n'
+-        '1. Пришли SkryonRelease-BUILD.json (подписанный на компьютере).\n'
++        'Релизы Skryon для Windows, Android и Android TV\n'
++        '1. Пришли подписанный JSON для нужной платформы.\n'
+         '2. Пришли все файлы .skpart из папки релиза.\n'
+         '3. Нажми «Проверить файлы», затем «Выпустить обновление».\n'
+         'Бот проверяет цифровую подпись манифеста, SHA-256 и версию установщика.\n'
+-        + ('Публикация включена.' if _STORE.enabled else
+-           'Публикация пока выключена на сервере. Загрузка и проверка доступны.'))
++        + '\n'.join(f'{name}: {"включено" if _STORES[route].enabled else "выключено"}'
++                    for name, route in (("Windows", "release"), ("Android", "mobile"), ("Android TV", "tv"))))
+ 
+ 
+ async def release_file(message: Message) -> None:
+@@ -80,7 +86,16 @@
+     if not doc:
+         return
+     filename = doc.file_name or ''
+-    is_manifest = bool(MANIFEST_RE.fullmatch(filename))
++    route = "release"
++    mobile = re.fullmatch(r"([mt])([0-9]{1,10})\.json", filename)
++    if mobile:
++        route = "mobile" if mobile[1] == "m" else "tv"
++        filename = f"SkryonRelease-{int(mobile[2])}.json"
++    elif filename[:1] in ("m", "t") and COMPACT_CHUNK_RE.fullmatch("s" + filename[1:]):
++        route = "mobile" if filename[0] == "m" else "tv"
++        filename = "s" + filename[1:]
++    store = _STORES[route]
++    is_manifest = mobile is not None or bool(MANIFEST_RE.fullmatch(filename))
+     is_chunk = bool(CHUNK_RE.fullmatch(filename) or COMPACT_CHUNK_RE.fullmatch(filename))
+     if not is_manifest and not is_chunk:
+         # The existing bot can ignore all unrelated files.
+@@ -91,14 +106,14 @@
+         return
+     if is_chunk:
+         try:
+-            _STORE.chunk_target(filename, expected_size)
++            store.chunk_target(filename, expected_size)
+         except ReleaseError as exc:
+             await message.answer(f'Часть отклонена: {exc}')
+             return
+     async with _MUTEX:
+         temp_path = None
+         try:
+-            with tempfile.NamedTemporaryFile(prefix='skryon-tg-', dir=_STORE.staging,
++            with tempfile.NamedTemporaryFile(prefix='skryon-tg-', dir=store.staging,
+                                              delete=False) as dest:
+                 temp_path = Path(dest.name)
+             telegram_file = await message.bot.get_file(doc.file_id)
+@@ -106,24 +121,24 @@
+             if temp_path.stat().st_size != expected_size:
+                 raise ReleaseError('Telegram file size differs from declared size')
+             if is_manifest:
+-                manifest = _STORE.stage_manifest(temp_path.read_bytes(), filename)
++                manifest = store.stage_manifest(temp_path.read_bytes(), filename)
+                 await message.answer(
+                     f'✅ Подписанный релиз {manifest.build}\n'
+                     f'Версия {manifest.version} · Код {manifest.version_code}\n'
+                     f'SHA256 {manifest.sha256[:12]}…\n'
+                     'Пришли все части установщика.',
+-                    reply_markup=_keyboard(manifest.sha256))
++                    reply_markup=_keyboard(manifest.sha256, route))
+             else:
+-                digest, index, total = _STORE.stage_chunk_file(filename, temp_path)
++                digest, index, total = store.stage_chunk_file(filename, temp_path)
+                 temp_path = None
+                 try:
+-                    manifest, count, _ = _STORE.progress(digest)
++                    manifest, count, _ = store.progress(digest)
+                     await message.answer(
+                         f'✅ Часть {index}/{total} · {manifest.build} · получено {count}/{total}',
+-                        reply_markup=_keyboard(digest, ready=(count == total)))
++                        reply_markup=_keyboard(digest, route, ready=(count == total)))
+                 except ReleaseError:
+                     await message.answer(f'✅ Часть {index}/{total} принята. Пришли подписанный JSON.',
+-                                         reply_markup=_keyboard(digest))
++                                         reply_markup=_keyboard(digest, route))
+         except (ReleaseError, OSError) as exc:
+             log.warning('Release upload rejected (%s): %s', filename, exc)
+             await message.answer(f'❌ Файл не принят: {exc}')
+@@ -139,58 +154,59 @@
+     if not _private_callback(query):
+         await query.answer('Недостаточно прав', show_alert=True)
+         return
+-    m = re.fullmatch(r'release:(check|publish|normal|critical|confirmnormal|confirmcritical|cancel):([0-9a-f]{24})', query.data or '')
++    m = re.fullmatch(r'(release|mobile|tv):(check|publish|normal|critical|confirmnormal|confirmcritical|cancel):([0-9a-f]{24})', query.data or '')
+     if not m:
+         await query.answer('Устаревшая кнопка', show_alert=True)
+         return
+-    action, short = m.groups()
++    route, action, short = m.groups()
++    store = _STORES[route]
+     await query.answer()
+     async with _MUTEX:
+         try:
+-            digest = _resolve_digest(short)
+-            manifest, have, total = _STORE.progress(digest)
++            digest = _resolve_digest(short, store)
++            manifest, have, total = store.progress(digest)
+             if action == 'check':
+                 if not total or have != total:
+                     await query.message.answer(f'{manifest.build}: получено {have}/{total} частей.')
+                     return
+-                await asyncio.to_thread(_STORE._assembled_file, manifest)
++                await asyncio.to_thread(store._assembled_file, manifest)
+                 text = (f'✅ Сборка {manifest.build} проверена.\n'
+                         f'Версия {manifest.version}, code {manifest.version_code}.\n'
+-                        'Подпись издателя, SHA256 и версия в EXE совпадают.')
+-                if not _STORE.enabled:
++                        'Подпись издателя и SHA256 подтверждены.')
++                if not store.enabled:
+                     text += '\n⛔ Публикация на сервере отключена.'
+-                await query.message.answer(text, reply_markup=_keyboard(digest, ready=True))
++                await query.message.answer(text, reply_markup=_keyboard(digest, route, ready=True))
+             elif action == 'publish':
+-                if not _STORE.enabled:
++                if not store.enabled:
+                     raise ReleaseError('Публикация на сервере ещё не активирована')
+-                await asyncio.to_thread(_STORE.validate_candidate, digest)
+-                rows = [[InlineKeyboardButton(text='Обычное', callback_data=f'release:normal:{short}')]]
++                await asyncio.to_thread(store.validate_candidate, digest)
++                rows = [[InlineKeyboardButton(text='Обычное', callback_data=f'{route}:normal:{short}')]]
+                 if manifest.allows_critical:
+-                    rows.append([InlineKeyboardButton(text='Критическое', callback_data=f'release:critical:{short}')])
+-                rows.append([InlineKeyboardButton(text='Отмена', callback_data=f'release:cancel:{short}')])
++                    rows.append([InlineKeyboardButton(text='Критическое', callback_data=f'{route}:critical:{short}')])
++                rows.append([InlineKeyboardButton(text='Отмена', callback_data=f'{route}:cancel:{short}')])
+                 await query.message.answer('Тип обновления', reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+             elif action in ('normal', 'critical'):
+-                if not _STORE.enabled or (action == 'critical' and not manifest.allows_critical):
++                if not store.enabled or (action == 'critical' and not manifest.allows_critical):
+                     raise ReleaseError('Этот тип обновления недоступен')
+-                _PENDING[(query.from_user.id, digest)] = (action, time.monotonic() + 900)
++                _PENDING[(query.from_user.id, route, digest)] = (action, time.monotonic() + 900)
+                 label = 'критическое' if action == 'critical' else 'обычное'
+                 keys = InlineKeyboardMarkup(inline_keyboard=[
+-                    [InlineKeyboardButton(text='Подтвердить публикацию', callback_data=f'release:confirm{action}:{short}')],
+-                    [InlineKeyboardButton(text='Отмена', callback_data=f'release:cancel:{short}')]])
++                    [InlineKeyboardButton(text='Подтвердить публикацию', callback_data=f'{route}:confirm{action}:{short}')],
++                    [InlineKeyboardButton(text='Отмена', callback_data=f'{route}:cancel:{short}')]])
+                 await query.message.answer(
+-                    f'Опубликовать {label} обновление Skryon {manifest.build} ({manifest.version})?\n'
++                    f'Опубликовать {label} обновление Skryon {store.channel} {manifest.build} ({manifest.version})?\n'
+                     'После подтверждения пользователи смогут скачать новую версию.',
+                     reply_markup=keys)
+             elif action == 'cancel':
+-                _PENDING.pop((query.from_user.id, digest), None)
++                _PENDING.pop((query.from_user.id, route, digest), None)
+                 await query.message.answer('Публикация отменена. Файлы остались в приватном хранилище.')
+             elif action.startswith('confirm'):
+                 mode = action.removeprefix('confirm')
+-                pending = _PENDING.get((query.from_user.id, digest))
++                pending = _PENDING.get((query.from_user.id, route, digest))
+                 if not pending or pending[0] != mode or pending[1] < time.monotonic():
+                     raise ReleaseError('Подтверждение устарело, нажми «Выпустить обновление» ещё раз')
+-                del _PENDING[(query.from_user.id, digest)]
+-                final = await asyncio.to_thread(_STORE.publish, digest, mode)
++                del _PENDING[(query.from_user.id, route, digest)]
++                final = await asyncio.to_thread(store.publish, digest, mode)
+                 log.warning('SKRYON_RELEASE_PUBLISHED build=%s version=%s code=%s sha=%s',
+                             final.build, final.version, final.version_code, final.sha256)
+                 await query.message.answer(
+@@ -207,4 +223,5 @@
+ def register_release_routes(dp: Dispatcher) -> None:
+     dp.message.register(release_help, Command('release'))
+     dp.message.register(release_file, F.document)
+-    dp.callback_query.register(release_callback, F.data.startswith('release:'))
++    for route in _STORES:
++        dp.callback_query.register(release_callback, F.data.startswith(route + ':'))
+--- a/tools/ReleaseManifestTool/Program.cs
++++ b/tools/ReleaseManifestTool/Program.cs
+@@ -9,6 +9,10 @@
+     Console.Error.WriteLine("Usage: init | sign <installerPath> <versionCode> <version> <downloadUrl> <outputJson> [--allow-critical] | verify <installerPath> <manifestJson>");
+     return 1;
+ }
++static string Channel(string url) =>
++    url.StartsWith("https://updates.skryon.ru/v1/android-tv/download/", StringComparison.Ordinal) ? "android-tv" :
++    url.StartsWith("https://updates.skryon.ru/v1/android/download/", StringComparison.Ordinal) ? "android" : "windows";
++
+ static bool IsAllowedDownloadUrl(string url, string sha)
+ {
+     if (!Uri.TryCreate(url, UriKind.Absolute, out var u) ||
+@@ -16,7 +20,7 @@
+         u.UserInfo.Length != 0 || u.Query.Length != 0 || u.Fragment.Length != 0)
+         return false;
+     return u.Host == "updates.skryon.ru"
+-        ? url == "https://updates.skryon.ru/v1/windows/download/" + sha
++        ? url == $"https://updates.skryon.ru/v1/{Channel(url)}/download/" + sha
+         : u.Host == "skryon.ru" &&
+           u.AbsolutePath.StartsWith("/downloads/windows/", StringComparison.Ordinal);
+ }
+@@ -40,7 +44,7 @@
+     const string pinned = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETxGHQgaATere1BFfKQLU9gZzvqesNsAtZoo+0YDYhn/gfPdhvh/ooV+b4WeAlSL+e35ODRckNozzr/uc9HJs9w==";
+     using var verifier = ECDsa.Create();
+     verifier.ImportSubjectPublicKeyInfo(Convert.FromBase64String(pinned), out _);
+-    string canonicalVerify = string.Join("\n", "skryon-windows-update-v1",
++    string canonicalVerify = string.Join("\n", $"skryon-{Channel(url)}-update-v1",
+         "version_code="+code, "version="+ver, "download_url="+url, "sha256="+sha);
+     if (!verifier.VerifyData(Encoding.UTF8.GetBytes(canonicalVerify),
+         Convert.FromBase64String(signature), HashAlgorithmName.SHA256,
+@@ -95,7 +99,7 @@
+ string sha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(installer))).ToLowerInvariant();
+ if (!IsAllowedDownloadUrl(url, sha))
+     throw new ArgumentException("Invalid trusted download URL.");
+-string canonical = string.Join("\n","skryon-windows-update-v1",
++string canonical = string.Join("\n",$"skryon-{Channel(url)}-update-v1",
+     "version_code="+versionCode, "version="+version, "download_url="+url, "sha256="+sha);
+ string signature = Convert.ToBase64String(signer.SignData(
+     Encoding.UTF8.GetBytes(canonical), HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+--- a/tools/WindowsUpdateApi/ecdsa-publisher-staged/release_core.py
++++ b/tools/WindowsUpdateApi/ecdsa-publisher-staged/release_core.py
+@@ -61,7 +61,17 @@
+             f"sha256={data['sha256']}").encode('utf-8')
+ 
+ 
+-def validate_manifest(blob: bytes, file_name: str) -> Manifest:
++def validate_manifest(blob: bytes, file_name: str, channel: str = "windows") -> Manifest:
++    if channel != "windows":
++        try:
++            data = validate(blob, PUBLISHER_PUBLIC_SPKI, channel)
++            code = data["versionCode"]
++            if file_name != f"SkryonRelease-{code}.json":
++                raise ValueError("APK version does not match manifest name")
++            return Manifest(code, data["version"], data["downloadUrl"], data["sha256"],
++                            data["signature"], str(code), data.get("updateType") == "critical")
++        except Exception as exc:
++            raise ReleaseError("Invalid signed APK manifest") from exc
+     name = MANIFEST_RE.fullmatch(file_name)
+     if name is None or len(blob) > 12288:
+         raise ReleaseError("Invalid Skryon manifest filename or file size")
+@@ -141,7 +151,8 @@
+ 
+ 
+ class ReleaseStore:
+-    def __init__(self, staging: Path, update_store: Path, *, enabled: bool = False):
++    def __init__(self, staging: Path, update_store: Path, *, enabled: bool = False, channel: str = "windows"):
++        self.channel = channel
+         self.staging = Path(staging)
+         self.update_store = Path(update_store)
+         self.enabled = enabled
+@@ -149,7 +160,7 @@
+         self.public_manifest = self.update_store / 'current.json'
+ 
+     def stage_manifest(self, payload: bytes, name: str) -> Manifest:
+-        manifest = validate_manifest(payload, name)
++        manifest = validate_manifest(payload, name, self.channel)
+         directory = self.staging / manifest.sha256
+         directory.mkdir(mode=0o700, exist_ok=True)
+         # This cannot mutate any already stored signed manifest.
+@@ -206,7 +217,7 @@
+         if not p.is_file():
+             raise ReleaseError('Send signed SkryonRelease-BUILD.json before publishing')
+         build = (self.staging / digest / 'build.txt').read_text(encoding='ascii').strip()
+-        manifest = validate_manifest(p.read_bytes(), f'SkryonRelease-{build}.json')
++        manifest = validate_manifest(p.read_bytes(), f'SkryonRelease-{build}.json', self.channel)
+         if manifest.sha256 != digest:
+             raise ReleaseError('Signed SHA256 and staged directory disagree')
+         return manifest
+@@ -232,18 +243,28 @@
+             raise ReleaseError('Invalid chunk series')
+         return manifest, len(numbers), total
+ 
++    def _check_binary(self, path: Path, manifest: Manifest):
++        if self.channel == "windows":
++            if inspect_exe_version(path) != (manifest.build, manifest.version):
++                raise ReleaseError("Installer version does not match manifest")
++        else:
++            import zipfile
++            try:
++                with zipfile.ZipFile(path) as apk:
++                    apk.getinfo("AndroidManifest.xml")
++            except (zipfile.BadZipFile, KeyError) as exc:
++                raise ReleaseError("Invalid APK archive") from exc
++
+     def _assembled_file(self, manifest: Manifest) -> Path:
+         d = self.staging / manifest.sha256
+         _, count, total = self.progress(manifest.sha256)
+         if not total or count != total:
+             raise ReleaseError(f'Incomplete installer: {count}/{total} parts')
+-        output = d / 'validated-installer.exe'
++        output = d / ('validated-installer.exe' if self.channel == 'windows' else 'validated.apk')
+         if output.is_file():
+             actual = self._sha_file(output)
+             if actual == manifest.sha256:
+-                build, version = inspect_exe_version(output)
+-                if build != manifest.build or version != manifest.version:
+-                    raise ReleaseError('Cached installer VERSIONINFO does not match release')
++                self._check_binary(output, manifest)
+                 return output
+             output.unlink()
+         fd, tempfile_name = tempfile.mkstemp(prefix='.assembling-', dir=d)
+@@ -271,9 +292,7 @@
+                 os.fsync(out.fileno())
+             if sha.hexdigest() != manifest.sha256:
+                 raise ReleaseError('Installer hash does not match offline-signed manifest')
+-            build, version = inspect_exe_version(temp)
+-            if build != manifest.build or version != manifest.version:
+-                raise ReleaseError('Installer PE ProductVersion or FileVersion does not match the signed release')
++            self._check_binary(temp, manifest)
+             os.replace(temp, output)
+             output.chmod(0o600)
+             return output
+@@ -318,14 +337,17 @@
+             raise ReleaseError('Current production digest invalid')
+         # Verify signature with a well-formed temporary contextual build label.
+         content = self.public_manifest.read_bytes()
+-        return validate_manifest(content, 'SkryonRelease-26K100.json')
++        name = '26K100' if self.channel == 'windows' else str(code)
++        return validate_manifest(content, f'SkryonRelease-{name}.json', self.channel)
+ 
+     def validate_candidate(self, digest: str) -> Manifest:
+         manifest = self.get_manifest(digest)
+         current = self._existing_release()
+-        if current and manifest.version_code <= current.version_code:
++        escalation = (self.channel != "windows" and current and manifest.sha256 == current.sha256 and
++                      manifest.version_code == current.version_code and manifest.allows_critical and not current.allows_critical)
++        if current and manifest.version_code <= current.version_code and not escalation:
+             raise ReleaseError(f'Only newer version codes may be published (current: {current.version_code})')
+-        if manifest.version_code < 20261039:
++        if self.channel == "windows" and manifest.version_code < 20261039:
+             raise ReleaseError('Legacy/QA release is not eligible for this publication channel')
+         if not self.enabled:
+             raise ReleaseError('Server publication is disabled until deployment and QA are completed')
+@@ -343,7 +365,7 @@
+             del payload['policySignature'], payload['updateType']
+             manifest_blob = json.dumps(payload).encode('utf-8')
+         try:
+-            publish_locked(self.update_store, src, manifest_blob)
++            publish_locked(self.update_store, src, manifest_blob, channel=self.channel)
+         except Exception as exc:
+             raise ReleaseError('Private release publication rejected') from exc
+         return manifest
+--- a/tools/WindowsUpdateApi/ecdsa-publisher-staged/latest_api.py
++++ b/tools/WindowsUpdateApi/ecdsa-publisher-staged/latest_api.py
+@@ -39,7 +39,9 @@
+         obj[k] = v
+     return obj
+ 
+-def validate(raw: bytes, public_spki: str = PINNED) -> dict:
++def validate(raw: bytes, public_spki: str = PINNED, channel: str = "windows") -> dict:
++    if channel not in ("windows", "android", "android-tv"):
++        raise ValueError("Invalid channel")
+     if not 0 < len(raw) <= LIMIT:
+         raise ValueError("Invalid manifest size")
+     m = json.loads(raw, object_pairs_hook=unique_object)
+@@ -52,12 +54,12 @@
+     if (type(code) is not int or not 1 <= code <= 2_147_483_647 or
+         not isinstance(ver, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver) or
+         not isinstance(digest, str) or not DIGEST.fullmatch(digest) or
+-        url != f"https://{HOST}{DOWNLOAD}{digest}"):
++        url != f"https://{HOST}/v1/{channel}/download/{digest}"):
+         raise ValueError("Invalid metadata or non-API download URL")
+     key = serialization.load_der_public_key(base64.b64decode(public_spki, validate=True))
+     if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1):
+         raise ValueError("Unexpected publisher key")
+-    data = "\n".join(("skryon-windows-update-v1", f"version_code={code}",
++    data = "\n".join((f"skryon-{channel}-update-v1", f"version_code={code}",
+                       f"version={ver}", f"download_url={url}", f"sha256={digest}")).encode()
+     key.verify(base64.b64decode(m["signature"], validate=True), data, ec.ECDSA(hashes.SHA256()))
+     if "updateType" in m:
+@@ -82,9 +84,9 @@
+         raise ValueError("Manifest too large")
+     return data
+ 
+-def latest(store: Path, public_spki: str = PINNED):
++def latest(store: Path, public_spki: str = PINNED, channel="windows"):
+     raw = bounded_read(store / "current.json")
+-    return raw, validate(raw, public_spki)
++    return raw, validate(raw, public_spki, channel)
+ 
+ def sync_dir(path: Path):
+     if os.name == "posix":
+@@ -109,13 +111,13 @@
+             os.unlink(name)
+ 
+ def publish_locked(store: Path, source: Path, raw: bytes,
+-                   public_spki: str = PINNED):
++                   public_spki: str = PINNED, channel="windows"):
+     """Call from the serialized admin-bot publication path, never from HTTP.
+     The pinned offline ECDSA signature authenticates the installer SHA-256.
+     No unsigned release or caller-selected key is accepted in production.
+     Store and archive must already be private, owned by the publisher, and not web roots.
+     """
+-    m = validate(raw, public_spki)
++    m = validate(raw, public_spki, channel)
+     archive = store / "archive"
+     if store.is_symlink() or archive.is_symlink() or not archive.is_dir():
+         raise ValueError("Unsafe private store")
+@@ -124,11 +126,14 @@
+     if file_hash(source) != m["sha256"]:
+         raise ValueError("Installer SHA-256 mismatch")
+     if (store / "current.json").exists():
+-        _, current = latest(store, public_spki)
+-        if m["versionCode"] <= current["versionCode"]:
++        _, current = latest(store, public_spki, channel)
++        escalation = (channel != "windows" and m["versionCode"] == current["versionCode"] and
++                      m["sha256"] == current["sha256"] and "updateType" not in current and
++                      m.get("updateType") == "critical")
++        if m["versionCode"] <= current["versionCode"] and not escalation:
+             raise ValueError("Only a strictly newer release is permitted")
+     digest = m["sha256"]
+-    dest = archive / (digest + ".exe")
++    dest = archive / (digest + (".exe" if channel == "windows" else ".apk"))
+     if dest.exists():
+         if not regular_file(dest) or file_hash(dest) != digest:
+             raise ValueError("Archive collision")
+@@ -148,7 +153,7 @@
+             if os.path.exists(tmp):
+                 os.unlink(tmp)
+     # Keep every accepted manifest privately as well as its installer.
+-    archived_manifest = archive / (digest + ".json")
++    archived_manifest = archive / (digest + (".critical.json" if channel != "windows" and "updateType" in m else ".json"))
+     if archived_manifest.exists():
+         if bounded_read(archived_manifest) != raw:
+             raise ValueError("Archive manifest collision")
+@@ -183,21 +188,28 @@
+         def serve(self, head):
+             try:
+                 # Match exact request paths; no query, suffix, encoded traversal or archive access.
+-                if self.path != LATEST and not re.fullmatch(
+-                    re.escape(DOWNLOAD) + r"[0-9a-f]{64}", self.path
++                channel = self.path.split("/")[2] if self.path.startswith("/v1/") else ""
++                if channel not in ("windows", "android", "android-tv"):
++                    self.reply(404, "text/plain", 0)
++                    return
++                current_path = f"/v1/{channel}/latest"
++                download_path = f"/v1/{channel}/download/"
++                root = store if channel == "windows" else store / channel
++                if self.path != current_path and not re.fullmatch(
++                    re.escape(download_path) + r"[0-9a-f]{64}", self.path
+                 ):
+                     self.reply(404, "text/plain", 0)
+                     return
+-                raw, m = latest(store, public_spki)
+-                path = store / "archive" / (m["sha256"] + ".exe")
++                raw, m = latest(root, public_spki, channel)
++                path = root / "archive" / (m["sha256"] + (".exe" if channel == "windows" else ".apk"))
+                 if not regular_file(path):
+                     raise FileNotFoundError("Current installer")
+-                if self.path == LATEST:
++                if self.path == current_path:
+                     self.reply(200, "application/json", len(raw))
+                     if not head:
+                         self.wfile.write(raw)
+                     return
+-                if self.path != DOWNLOAD + m["sha256"]:
++                if self.path != download_path + m["sha256"]:
+                     self.reply(404, "text/plain", 0)
+                     return
+                 with path.open("rb") as f:

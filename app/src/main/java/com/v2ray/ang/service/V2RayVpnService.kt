@@ -182,6 +182,10 @@ class V2RayVpnService : VpnService(), ServiceControl {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (com.v2ray.ang.update.AndroidUpdates.blocked(this)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         Log.i(AppConfig.TAG, "StartCore-VPN: Service command received")
         // Never start a cached signed Skryon pool config in legacy/manual mode
         // after the registered-device identity has been cleared or revoked.
