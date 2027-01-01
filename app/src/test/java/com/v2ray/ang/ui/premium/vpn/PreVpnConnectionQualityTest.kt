@@ -7,6 +7,17 @@ import org.junit.Test
 
 class PreVpnConnectionQualityTest {
     @Test
+    fun phoneQualityLabelsDoNotExposeSpeedThresholdOrMislabelUnknown() {
+        assertEquals("Проверяем качество сети…", phoneConnectionQualityLabel(null))
+        assertEquals("Скорость сети в норме", phoneConnectionQualityLabel(PreVpnConnectionQuality.Good))
+        assertEquals("Плохое соединение", phoneConnectionQualityLabel(PreVpnConnectionQuality.Critical))
+        assertEquals("Плохое соединение", phoneConnectionQualityLabel(PreVpnConnectionQuality.Unstable))
+        assertEquals("Не удалось оценить качество сети", phoneConnectionQualityLabel(PreVpnConnectionQuality.Unknown))
+        assertEquals("Не удалось оценить качество сети", phoneConnectionQualityLabel(PreVpnConnectionQuality.Offline))
+    }
+
+
+    @Test
     fun `warning is shown only for critical or offline states`() {
         assertFalse(PreVpnConnectionQuality.Good.shouldWarn)
         assertFalse(PreVpnConnectionQuality.Unknown.shouldWarn)
@@ -134,4 +145,60 @@ class PreVpnConnectionQualityTest {
         isValidated = isValidated,
         downstreamBandwidthKbps = downstreamBandwidthKbps,
     )
+
+    @Test
+    fun tvStatusUsesExactlyOneQualityMessage() {
+        for (quality in listOf(PreVpnConnectionQuality.Critical, PreVpnConnectionQuality.Unstable, PreVpnConnectionQuality.Offline)) {
+            assertEquals("Плохое соединение", tvConnectedSubtitle(quality))
+            assertEquals("Подключено", tvConnectedTitle(quality))
+        }
+        for (quality in listOf(null, PreVpnConnectionQuality.Good, PreVpnConnectionQuality.Unknown)) {
+            assertEquals("Ваше соединение безопасно", tvConnectedSubtitle(quality))
+            assertEquals("Всё в порядке", tvConnectedTitle(quality))
+        }
+    }
+
+    @Test
+    fun tvQualityNeedsTwoPoorSamplesAndTwoGoodSamples() {
+        val stable = TvConnectionQualityStabilizer()
+        assertEquals(PreVpnConnectionQuality.Good, stable.record(PreVpnConnectionQuality.Good))
+        assertEquals(PreVpnConnectionQuality.Good, stable.record(PreVpnConnectionQuality.Critical))
+        assertTrue(stable.needsConfirmation)
+        assertEquals(PreVpnConnectionQuality.Unstable, stable.record(PreVpnConnectionQuality.Unstable))
+        assertFalse(stable.needsConfirmation)
+        assertEquals(PreVpnConnectionQuality.Unstable, stable.record(PreVpnConnectionQuality.Good))
+        assertTrue(stable.needsConfirmation)
+        assertEquals(PreVpnConnectionQuality.Good, stable.record(PreVpnConnectionQuality.Good))
+        assertFalse(stable.needsConfirmation)
+    }
+
+    @Test
+    fun tvQualityIgnoresSingleDipAndUnknownMeasurement() {
+        val stable = TvConnectionQualityStabilizer(PreVpnConnectionQuality.Good)
+        stable.record(PreVpnConnectionQuality.Critical)
+        assertEquals(PreVpnConnectionQuality.Good, stable.record(PreVpnConnectionQuality.Good))
+        assertFalse(stable.needsConfirmation)
+        stable.record(PreVpnConnectionQuality.Critical)
+        assertEquals(PreVpnConnectionQuality.Good, stable.record(PreVpnConnectionQuality.Unknown))
+        assertFalse(stable.needsConfirmation)
+        assertEquals(PreVpnConnectionQuality.Good, stable.record(PreVpnConnectionQuality.Critical))
+        assertTrue(stable.needsConfirmation)
+    }
+
+    @Test
+    fun tvQualityRetainsWarningUntilRecoveryIsConfirmed() {
+        val stable = TvConnectionQualityStabilizer(PreVpnConnectionQuality.Critical)
+        stable.record(PreVpnConnectionQuality.Good)
+        assertEquals(PreVpnConnectionQuality.Critical, stable.record(PreVpnConnectionQuality.Unknown))
+        assertEquals(PreVpnConnectionQuality.Critical, stable.record(PreVpnConnectionQuality.Good))
+        assertEquals(PreVpnConnectionQuality.Good, stable.record(PreVpnConnectionQuality.Good))
+    }
+
+    @Test
+    fun tvQualityFirstPoorSampleRequiresConfirmation() {
+        val stable = TvConnectionQualityStabilizer()
+        assertEquals(null, stable.record(PreVpnConnectionQuality.Critical))
+        assertTrue(stable.needsConfirmation)
+        assertEquals(PreVpnConnectionQuality.Critical, stable.record(PreVpnConnectionQuality.Critical))
+    }
 }

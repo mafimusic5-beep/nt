@@ -453,6 +453,8 @@
     <string name="emery_expires_label" tools:ignore="MissingTranslation">Valid until</string>
     <string name="emery_router_soon" tools:ignore="MissingTranslation">Router setup will be available in a future update.</string>
 
+    <string name="vpn_starting_notification" tools:ignore="MissingTranslation">Starting connection</string>
+    <string name="vpn_recovery_notification" tools:ignore="MissingTranslation">Restoring VPN connection</string>
 </resources>
 
 

@@ -28,11 +28,12 @@ import com.v2ray.ang.handler.ManualModeDebugLogger
 import com.v2ray.ang.handler.ManualModeDiagnostics
 import com.v2ray.ang.handler.NotificationManager
 import com.v2ray.ang.handler.RegionalPolicyManager
-import com.v2ray.ang.handler.RegionalPolicyMode
 import com.v2ray.ang.handler.EmeryAccessManager
+import com.v2ray.ang.handler.EmeryVpnSync
 import com.v2ray.ang.handler.SkryonVpnConnectionIntent
 import com.v2ray.ang.handler.SkryonVpnAutoConnectScheduler
 import com.v2ray.ang.handler.isPremiumVpnServiceStartAllowed
+import com.v2ray.ang.handler.shouldAwaitAuthenticatedSystemStart
 import com.v2ray.ang.handler.SettingsManager
 import com.v2ray.ang.handler.V2RayServiceManager
 import com.v2ray.ang.network.EmeryBackendClient
@@ -40,6 +41,7 @@ import com.v2ray.ang.ui.premium.SKRYON_ACTIVATION_CODE_PREF
 import com.v2ray.ang.ui.premium.SKRYON_VPN_SESSION_ID_PREF
 import com.v2ray.ang.ui.premium.SKRYON_VPN_IMPORT_FINGERPRINT_PREF
 import com.v2ray.ang.ui.premium.SKRYON_SERVER_ID_PREF
+import com.v2ray.ang.ui.premium.vpn.VpnTunnelTrafficVerifier
 import com.v2ray.ang.security.DeviceBoundVlessProxy
 import com.v2ray.ang.security.EmeryDeviceGateConfig
 import com.v2ray.ang.util.MyContextWrapper
@@ -70,11 +72,18 @@ class V2RayVpnService : VpnService(), ServiceControl {
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var sessionHeartbeatJob: Job? = null
     private var serviceLivenessJob: Job? = null
+    private var trafficWatchdogJob: Job? = null
+    @Volatile
+    private var lastSignedRenewalAt = 0L
+    @Volatile
+    private var consecutiveSignedRenewals = 0
+    private var systemRecoveryJob: Job? = null
     @Volatile
     private var serviceLeaseId: String = ""
     // Network callbacks wake the retry loop immediately when Wi-Fi/mobile
     // returns instead of waiting for the next 5s/30s heartbeat tick.
     private val underlayChanges = Channel<Unit>(Channel.CONFLATED)
+    private val trafficNetworkChanges = Channel<Unit>(Channel.CONFLATED)
     @Volatile
     private var stopInProgress = false
     @Volatile
@@ -104,36 +113,42 @@ class V2RayVpnService : VpnService(), ServiceControl {
     @delegate:RequiresApi(Build.VERSION_CODES.P)
     private val defaultNetworkCallback by lazy {
         object : ConnectivityManager.NetworkCallback() {
+            private var currentUnderlay: Network? = null
+            private var validated = false
+
             override fun onAvailable(network: Network) {
+                if (currentUnderlay == network) return
+                currentUnderlay = network
+                validated = false
                 setUnderlyingNetworks(arrayOf(network))
-                underlayChanges.trySend(Unit)
+                signalNetworkChange()
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                // Switch to the physical network chosen by Android; never
-                // report the VPN itself as its underlying transport.
-                setUnderlyingNetworks(arrayOf(network))
-                underlayChanges.trySend(Unit)
+                if (currentUnderlay != network) return
+                val isValidated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (validated == isValidated) return
+                validated = isValidated
+                signalNetworkChange()
             }
 
             override fun onLost(network: Network) {
-                // Losing Wi-Fi must not drop the cellular underlay that may
-                // already be available. Network callbacks can arrive out of
-                // order during a Wi-Fi <-> LTE handover.
-                val fallback = runCatching {
-                    connectivity.allNetworks.firstOrNull { other ->
-                        other != network &&
-                            connectivity.getNetworkCapabilities(other)?.let { caps ->
-                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                            } == true
-                    }
-                }.getOrNull()
-                setUnderlyingNetworks(fallback?.let { arrayOf(it) })
+                if (currentUnderlay != network) return
+                currentUnderlay = null
+                validated = false
+                // Let Android select the system default until the request
+                // delivers the replacement Wi-Fi, Ethernet or cellular network.
+                setUnderlyingNetworks(null)
+                signalNetworkChange()
+            }
+
+            private fun signalNetworkChange() {
                 underlayChanges.trySend(Unit)
+                trafficNetworkChanges.trySend(Unit)
             }
         }
     }
+
 
     override fun onCreate() {
         super.onCreate()
@@ -157,12 +172,15 @@ class V2RayVpnService : VpnService(), ServiceControl {
 //    }
 
     override fun onDestroy() {
-        deviceGateProxy?.stop()
-        deviceGateProxy = null
-        sessionHeartbeatJob?.cancel()
-        serviceLivenessJob?.cancel()
+        val wasAwaitingSystemRecovery = systemRecoveryJob != null
+        systemRecoveryJob?.cancel()
+        systemRecoveryJob = null
+        if (isRunning || (::mInterface.isInitialized && !vpnInterfaceClosed)) {
+            stopAllService(stopServiceInstance = false)
+        }
         SkryonVpnConnectionIntent.clearVpnServiceHeartbeat()
         underlayChanges.close()
+        trafficNetworkChanges.close()
         sessionScope.cancel()
         super.onDestroy()
         Log.i(AppConfig.TAG, "StartCore-VPN: Service destroyed")
@@ -171,7 +189,9 @@ class V2RayVpnService : VpnService(), ServiceControl {
         // The scheduled worker must release it BEFORE requesting a new lease:
         // clearing it here would let a late server-side release revoke a
         // newly reacquired session for the same device.
-        if (SkryonVpnConnectionIntent.shouldRetry(
+        // The waiting-only service has already queued the recovery worker.
+        // Do not generate another recovery chain merely because its wait expired.
+        if (!wasAwaitingSystemRecovery && SkryonVpnConnectionIntent.shouldRetry(
                 networkAvailable = true,
                 vpnAlreadyRunning = false,
             )
@@ -182,6 +202,10 @@ class V2RayVpnService : VpnService(), ServiceControl {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (com.v2ray.ang.update.AndroidUpdates.blocked(this)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         Log.i(AppConfig.TAG, "StartCore-VPN: Service command received")
         // Never start a cached signed Skryon pool config in legacy/manual mode
         // after the registered-device identity has been cleared or revoked.
@@ -214,23 +238,11 @@ class V2RayVpnService : VpnService(), ServiceControl {
             // Only the signed backend acquire flow in AutoConnectWorker may
             // launch a background premium session.
             if (intent?.hasExtra(SkryonVpnConnectionIntent.EXTRA_EXPLICIT_VPN_CONNECT) != true) {
-                // A duplicate OS callback must never tear down an already-live
-                // tunnel. Its running lease is maintained by the heartbeat job.
-                if (isRunning) {
-                    Log.i(AppConfig.TAG, "StartCore-VPN: ignoring duplicate OS start on live tunnel")
-                    return START_STICKY
-                }
-                if (SkryonVpnConnectionIntent.shouldRetry(
-                        networkAvailable = true,
-                        vpnAlreadyRunning = false,
-                    )
-                ) {
-                    SkryonVpnAutoConnectScheduler.ensureScheduled(applicationContext)
-                    SkryonVpnAutoConnectScheduler.requestOnce(applicationContext)
-                }
-                Log.i(AppConfig.TAG, "StartCore-VPN: OS start delegated to authenticated recovery")
-                stopSelf(startId)
-                return START_NOT_STICKY
+                // Android may start this service directly for Always-on or
+                // START_STICKY recovery. Stay in a legitimate foreground state
+                // while the existing authenticated worker obtains a new lease.
+                // Never start the cached tunnel before that worker succeeds.
+                return awaitAuthenticatedSystemStart(startId)
             }
             val explicitStart = intent?.getBooleanExtra(
                 SkryonVpnConnectionIntent.EXTRA_EXPLICIT_VPN_CONNECT,
@@ -247,11 +259,15 @@ class V2RayVpnService : VpnService(), ServiceControl {
                 return START_NOT_STICKY
             }
         }
+        systemRecoveryJob?.cancel()
+        systemRecoveryJob = null
         try {
             serviceLeaseId = MmkvManager.decodeSettingsString(SKRYON_VPN_SESSION_ID_PREF, "")
                 ?.trim().orEmpty()
-            // Promote to foreground immediately to avoid FGS timeout
-            NotificationManager.showNotification(MmkvManager.getSelectServer()?.let { MmkvManager.decodeServerConfig(it) })
+            // Become a foreground service before resolving the gateway,
+            // preparing TUN, or loading the native environment.
+            NotificationManager.showRecoveryNotification(restoring = false)
+            Log.i(AppConfig.TAG, "StartCore-VPN: foreground established before native setup")
             if (!RegionalPolicyManager.isPolicyReadyForServiceStart(this)) {
                 Log.e(AppConfig.TAG, "StartCore-VPN: Russia policy data is stale or incomplete")
                 MessageUtil.sendMsg2UI(this, AppConfig.MSG_STATE_START_FAILURE, "")
@@ -282,6 +298,54 @@ class V2RayVpnService : VpnService(), ServiceControl {
         //return super.onStartCommand(intent, flags, startId)
     }
 
+    private fun awaitAuthenticatedSystemStart(startId: Int): Int {
+        if (!shouldAwaitAuthenticatedSystemStart(
+                autoConnectEnabled = MmkvManager.decodeStartOnBoot(),
+                userRequestedConnection = SkryonVpnConnectionIntent.isArmed(),
+                vpnPermissionGranted = VpnService.prepare(this) == null,
+            )
+        ) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (systemRecoveryJob?.isActive == true) return START_STICKY
+        return try {
+            NotificationManager.showRecoveryNotification()
+            // This process owns the VPN core. Since it is not running, any
+            // previous liveness pulse belongs to a dead instance.
+            if (!V2RayServiceManager.isRunning()) {
+                SkryonVpnConnectionIntent.clearVpnServiceHeartbeat()
+            }
+            SkryonVpnAutoConnectScheduler.ensureScheduled(applicationContext)
+            SkryonVpnAutoConnectScheduler.requestOnce(applicationContext)
+            systemRecoveryJob = sessionScope.launch(Dispatchers.Main) {
+                repeat(18) {
+                    delay(5_000L)
+                    if (isRunning || stopInProgress) return@launch
+                    if (!shouldAwaitAuthenticatedSystemStart(
+                            MmkvManager.decodeStartOnBoot(),
+                            SkryonVpnConnectionIntent.isArmed(),
+                            VpnService.prepare(this@V2RayVpnService) == null,
+                        )
+                    ) {
+                        stopSelf()
+                        return@launch
+                    }
+                }
+                // WorkManager remains responsible for constrained retries.
+                // Do not keep a waiting-only process alive indefinitely.
+                Log.i(AppConfig.TAG, "StartCore-VPN: system recovery wait expired")
+                if (!isRunning && !stopInProgress) stopSelf()
+            }
+            Log.i(AppConfig.TAG, "StartCore-VPN: system foreground recovery waiting for authorized lease")
+            START_STICKY
+        } catch (error: Exception) {
+            Log.w(AppConfig.TAG, "StartCore-VPN: system recovery scheduling failed (${error.javaClass.simpleName})")
+            stopSelf(startId)
+            START_NOT_STICKY
+        }
+    }
+
     override fun getService(): Service {
         return this
     }
@@ -293,7 +357,8 @@ class V2RayVpnService : VpnService(), ServiceControl {
         }
         val resolvedGate = pendingDeviceGate
         if (resolvedGate != null) {
-            val proxy = DeviceBoundVlessProxy { socket -> protect(socket) }
+            val lowRam = (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).isLowRamDevice
+            val proxy = DeviceBoundVlessProxy(lowRam = lowRam) { socket -> protect(socket) }
             if (!proxy.start(resolvedGate)) {
                 Log.e(AppConfig.TAG, "StartCore-VPN: Device gate could not bind")
                 proxy.stop()
@@ -309,10 +374,11 @@ class V2RayVpnService : VpnService(), ServiceControl {
         }
         startServiceLivenessHeartbeat()
         startSessionHeartbeat()
+        startTrafficWatchdog()
     }
 
     override fun stopService() {
-        stopAllService(true)
+        stopAllService()
     }
 
     override fun vpnProtect(socket: Int): Boolean {
@@ -334,6 +400,11 @@ class V2RayVpnService : VpnService(), ServiceControl {
         val profile = MmkvManager.decodeServerConfig(selectedGuid)
         if (!EmeryDeviceGateConfig.isGateProfile(profile)) {
             return true
+        }
+        val assignedPolicy = MmkvManager.decodeSettingsString(EmeryVpnSync.SESSION_POLICY_PREF, "")
+        if (assignedPolicy != RegionalPolicyManager.connectionPolicy()) {
+            Log.w(AppConfig.TAG, "StartCore-VPN: Assigned profile has a stale regional policy")
+            return false
         }
         val descriptor = EmeryDeviceGateConfig.descriptorFor(profile) ?: return false
         return runCatching {
@@ -459,7 +530,14 @@ class V2RayVpnService : VpnService(), ServiceControl {
         //if (MmkvManager.decodeSettingsBool(AppConfig.PREF_LOCAL_DNS_ENABLED) == true) {
         //  builder.addDnsServer(PRIVATE_VLAN4_ROUTER)
         //} else {
-        SettingsManager.getVpnDnsServers().forEach {
+        val lowRam = (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).isLowRamDevice
+        val configuredDns = SettingsManager.getVpnDnsServers()
+        val dnsServers = lowRamVpnDnsServers(
+            configured = configuredDns,
+            lowRam = lowRam,
+            premium = EmeryAccessManager.loadProfile() != null,
+        )
+        dnsServers.forEach {
             if (Utils.isPureIpAddress(it)) {
                 builder.addDnsServer(it)
             }
@@ -610,6 +688,8 @@ class V2RayVpnService : VpnService(), ServiceControl {
      */
     private fun startSessionHeartbeat() {
         sessionHeartbeatJob?.cancel()
+        lastSignedRenewalAt = 0L
+        consecutiveSignedRenewals = 0
         val accessKey = MmkvManager.decodeSettingsString(SKRYON_ACTIVATION_CODE_PREF, "")
             ?.trim().orEmpty()
         val initialSessionId = MmkvManager.decodeSettingsString(SKRYON_VPN_SESSION_ID_PREF, "")
@@ -618,7 +698,7 @@ class V2RayVpnService : VpnService(), ServiceControl {
         serviceLeaseId = initialSessionId
 
         sessionHeartbeatJob = sessionScope.launch {
-            var nextDelayMs = SESSION_HEARTBEAT_NORMAL_INTERVAL_MS
+            var nextDelayMs = 0L
             var wasOffline = false
             var lastHeartbeatAtMs = 0L
             while (isActive && isRunning && !stopInProgress) {
@@ -632,6 +712,7 @@ class V2RayVpnService : VpnService(), ServiceControl {
                         Log.i(AppConfig.TAG, "StartCore-VPN: Underlying network lost; preserving VPN")
                     }
                     wasOffline = true
+                    consecutiveSignedRenewals = 0
                     nextDelayMs = SESSION_HEARTBEAT_RETRY_INTERVAL_MS
                     continue
                 }
@@ -662,10 +743,16 @@ class V2RayVpnService : VpnService(), ServiceControl {
                 val heartbeat = EmeryBackendClient.heartbeatVpnSession(accessKey, sessionId)
                 if (!isActive || !isRunning || stopInProgress) break
                 if (heartbeat.isSuccess) {
-                    nextDelayMs = SESSION_HEARTBEAT_NORMAL_INTERVAL_MS
+                    lastSignedRenewalAt = SystemClock.elapsedRealtime()
+                    consecutiveSignedRenewals = (consecutiveSignedRenewals + 1).coerceAtMost(2)
+                    nextDelayMs = vpnNextHeartbeatDelayMs(
+                        requestDurationMs = SystemClock.elapsedRealtime() - lastHeartbeatAtMs,
+                        successful = true,
+                    )
                     continue
                 }
 
+                consecutiveSignedRenewals = 0
                 val reason = heartbeat.exceptionOrNull()?.message.orEmpty()
                 val action = vpnHeartbeatAction(reason)
                 val decision = when (action) {
@@ -673,17 +760,30 @@ class V2RayVpnService : VpnService(), ServiceControl {
                     VpnHeartbeatAction.REACQUIRE -> {
                         val recovery = reacquireExpiredSession(accessKey, sessionId)
                         if (recovery.isSuccess) {
+                            lastSignedRenewalAt = SystemClock.elapsedRealtime()
+                            consecutiveSignedRenewals = 1
                             Log.i(AppConfig.TAG, "StartCore-VPN: Authenticated VPN session restored")
-                            nextDelayMs = SESSION_HEARTBEAT_NORMAL_INTERVAL_MS
+                            nextDelayMs = vpnNextHeartbeatDelayMs(
+                                requestDurationMs = SystemClock.elapsedRealtime() - lastHeartbeatAtMs,
+                                successful = true,
+                            )
                             continue
                         }
-                        vpnHeartbeatAction(recovery.exceptionOrNull()?.message)
+                        val recoveryReason = recovery.exceptionOrNull()?.message.orEmpty()
+                        // Log only machine-readable codes, never import text or credentials.
+                        val safeReason = recoveryReason.takeIf { it.matches(Regex("[a-z0-9_]{1,100}")) }
+                            ?: "unclassified"
+                        Log.w(AppConfig.TAG, "StartCore-VPN: authenticated session recovery failed: $safeReason")
+                        vpnHeartbeatAction(recoveryReason)
                     }
                     VpnHeartbeatAction.STOP -> VpnHeartbeatAction.STOP
                 }
                 if (decision == VpnHeartbeatAction.RETRY) {
                     Log.w(AppConfig.TAG, "StartCore-VPN: Temporary heartbeat failure; retrying")
-                    nextDelayMs = SESSION_HEARTBEAT_RETRY_INTERVAL_MS
+                    nextDelayMs = vpnNextHeartbeatDelayMs(
+                        requestDurationMs = SystemClock.elapsedRealtime() - lastHeartbeatAtMs,
+                        successful = false,
+                    )
                     continue
                 }
 
@@ -700,6 +800,90 @@ class V2RayVpnService : VpnService(), ServiceControl {
             }
         }
     }
+
+    /** Run only for authenticated Skryon sessions, even when the TV UI is closed.
+     * A temporary WAN outage or one unavailable site is not a restart trigger.
+     */
+    private fun startTrafficWatchdog() {
+        trafficWatchdogJob?.cancel()
+        if (serviceLeaseId.isBlank() || pendingDeviceGate == null) return
+        val verifier = VpnTunnelTrafficVerifier(applicationContext)
+        trafficWatchdogJob = sessionScope.launch {
+            var failedRounds = 0
+            var failureSince = 0L
+            delay(10_000L)
+            while (isActive && isRunning && !stopInProgress) {
+                if (!hasUnderlyingInternetNetwork()) {
+                    failedRounds = 0
+                    failureSince = 0L
+                    withTimeoutOrNull(5_000L) { trafficNetworkChanges.receive() }
+                    continue
+                }
+                val (primary, independent) = verifier.backgroundRound()
+                val primaryOk = primary.ok
+                val independentOk = independent.ok
+                if (!isActive || !isRunning || stopInProgress) break
+                val now = SystemClock.elapsedRealtime()
+                if (primaryOk || independentOk) {
+                    if (failedRounds > 0) {
+                        Log.i(AppConfig.TAG, "StartCore-VPN: Background traffic restored without restart")
+                    }
+                    failedRounds = 0
+                    failureSince = 0L
+                    Log.i(AppConfig.TAG, "StartCore-VPN: Background traffic check primary=$primaryOk independent=$independentOk")
+                    withTimeoutOrNull(30_000L) { trafficNetworkChanges.receive() }
+                    continue
+                }
+                if (failedRounds == 0) failureSince = now
+                failedRounds++
+                Log.w(AppConfig.TAG, "StartCore-VPN: Background traffic unavailable rounds=$failedRounds " +
+                    "primary=${primary.reason.substringBefore(':')} " +
+                    "independent=${independent.reason.substringBefore(':')} signedRenewals=$consecutiveSignedRenewals")
+                // Wake the existing signed renewal loop; never run two
+                // acquire/heartbeat requests concurrently from the watchdog.
+                underlayChanges.trySend(Unit)
+                val wallNow = System.currentTimeMillis()
+                val lastRecovery = MmkvManager.decodeSettingsLong(TRAFFIC_RECOVERY_AT, 0L)
+                if (shouldRecoverBackgroundTraffic(
+                        failedRounds, now - failureSince,
+                        hasValidatedPhysicalNetwork(),
+                        consecutiveSignedRenewals, now - lastSignedRenewalAt,
+                        SkryonVpnConnectionIntent.shouldRetry(true, false),
+                        lastRecovery == 0L || wallNow - lastRecovery >= 300_000L,
+                    )
+                ) {
+                    withContext(Dispatchers.Main) {
+                        // Recheck manual OFF / permission / service state
+                        // before handing recovery to the existing signed worker.
+                        if (isRunning && !stopInProgress &&
+                            SkryonVpnConnectionIntent.shouldRetry(true, false) &&
+                            VpnService.prepare(this@V2RayVpnService) == null &&
+                            hasValidatedPhysicalNetwork() &&
+                            consecutiveSignedRenewals >= 2 &&
+                            SystemClock.elapsedRealtime() - lastSignedRenewalAt in 0..20_000L &&
+                            MmkvManager.encodeSettings(TRAFFIC_RECOVERY_AT, wallNow)
+                        ) {
+                            Log.w(AppConfig.TAG, "StartCore-VPN: Sustained data-plane failure; authenticated recovery requested")
+                            MessageUtil.sendMsg2UI(this@V2RayVpnService, AppConfig.MSG_STATE_START_FAILURE, "")
+                            stopAllService()
+                        }
+                    }
+                    if (!isActive || !isRunning) break
+                }
+                delay(10_000L)
+            }
+        }
+    }
+
+    private fun hasValidatedPhysicalNetwork(): Boolean = runCatching {
+        connectivity.allNetworks.any { network ->
+            connectivity.getNetworkCapabilities(network)?.let { caps ->
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            } == true
+        }
+    }.getOrDefault(false)
 
     private fun hasUnderlyingInternetNetwork(): Boolean = runCatching {
         connectivity.allNetworks.any { network ->
@@ -725,7 +909,10 @@ class V2RayVpnService : VpnService(), ServiceControl {
         if (serverId <= 0L || expectedFingerprint.isBlank()) {
             return Result.failure(IllegalStateException("reacquire_profile_missing"))
         }
-        val trafficPolicy = (RegionalPolicyManager.readMode() ?: RegionalPolicyMode.International).storageValue
+        val trafficPolicy = RegionalPolicyManager.connectionPolicy()
+        if (MmkvManager.decodeSettingsString(EmeryVpnSync.SESSION_POLICY_PREF, "") != trafficPolicy) {
+            return Result.failure(IllegalStateException("reacquire_profile_changed"))
+        }
         val payload = EmeryBackendClient.connectServer(accessKey, serverId, trafficPolicy)
             .getOrElse { return Result.failure(it) }
 
@@ -741,7 +928,8 @@ class V2RayVpnService : VpnService(), ServiceControl {
                 // restart is required before this state can be considered safe.
                 return Result.failure(IllegalStateException("reacquire_profile_changed"))
             }
-            if (!isRunning || stopInProgress || !sessionScope.isActive ||
+            if (!isRunning || stopInProgress || !SkryonVpnConnectionIntent.isArmed() ||
+                RegionalPolicyManager.connectionPolicy() != trafficPolicy ||
                 MmkvManager.decodeSettingsString(SKRYON_VPN_SESSION_ID_PREF, "") != expiredSessionId
             ) {
                 return Result.failure(IllegalStateException("reacquire_cancelled"))
@@ -763,13 +951,14 @@ class V2RayVpnService : VpnService(), ServiceControl {
     }
 
     private companion object {
-        const val SESSION_HEARTBEAT_NORMAL_INTERVAL_MS = 30_000L
         const val SESSION_HEARTBEAT_RETRY_INTERVAL_MS = 5_000L
         const val MIN_HEARTBEAT_GAP_MS = 2_000L
+        const val TRAFFIC_RECOVERY_AT = "SKRYON_LAST_BACKGROUND_TRAFFIC_RECOVERY"
     }
 
-    private fun stopAllService(isForced: Boolean = true) {
-        if (stopInProgress) {
+    @Synchronized
+    private fun stopAllService(stopServiceInstance: Boolean = true) {
+        if (stopInProgress || (!isRunning && vpnInterfaceClosed)) {
             return
         }
         stopInProgress = true
@@ -783,6 +972,8 @@ class V2RayVpnService : VpnService(), ServiceControl {
             sessionHeartbeatJob = null
             serviceLivenessJob?.cancel()
             serviceLivenessJob = null
+            trafficWatchdogJob?.cancel()
+            trafficWatchdogJob = null
             SkryonVpnConnectionIntent.clearVpnServiceHeartbeat()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 try {
@@ -792,41 +983,31 @@ class V2RayVpnService : VpnService(), ServiceControl {
                 }
             }
 
-            tun2SocksService?.stopTun2Socks()
+            runCatching { tun2SocksService?.stopTun2Socks() }
+                .onFailure { Log.e(AppConfig.TAG, "StartCore-VPN: Failed to stop tun2socks", it) }
             tun2SocksService = null
 
-            deviceGateProxy?.stop()
+            runCatching { deviceGateProxy?.stop() }
+                .onFailure { Log.e(AppConfig.TAG, "StartCore-VPN: Failed to stop device gate", it) }
             deviceGateProxy = null
             pendingDeviceGate = null
 
-            V2RayServiceManager.stopCoreLoop()
-
-            if (isForced) {
-                //stopSelf has to be called ahead of mInterface.close(). otherwise v2ray core cannot be stooped
-                //It's strage but true.
-                //This can be verified by putting stopself() behind and call stopLoop and startLoop
-                //in a row for several times. You will find that later created v2ray core report port in use
-                //which means the first v2ray core somehow failed to stop and release the port.
-                stopSelf()
-
+            // Request service destruction before closing the descriptor, as in
+            // the native core's existing shutdown order. Publish STOP only
+            // after the VPN interface has been closed.
+            if (stopServiceInstance) stopSelf()
+            if (::mInterface.isInitialized && !vpnInterfaceClosed) {
                 try {
-                    if (::mInterface.isInitialized && !vpnInterfaceClosed) {
-                        mInterface.close()
-                        vpnInterfaceClosed = true
-                    }
+                    mInterface.close()
+                    vpnInterfaceClosed = true
                 } catch (e: IllegalStateException) {
                     vpnInterfaceClosed = true
-                    ManualModeDiagnostics.reportError(
-                        code = ManualDiagnosticCodes.VPN_FD_ALREADY_CLOSED,
-                        message = "VPN interface already closed",
-                        source = "V2RayVpnService",
-                        details = e.message.orEmpty(),
-                    )
                     Log.w(AppConfig.TAG, "StartCore-VPN: Interface already closed", e)
                 } catch (e: Exception) {
                     Log.e(AppConfig.TAG, "StartCore-VPN: Failed to close interface", e)
                 }
             }
+            V2RayServiceManager.stopCoreLoop(notifyStopped = !::mInterface.isInitialized || vpnInterfaceClosed)
         } finally {
             stopInProgress = false
         }

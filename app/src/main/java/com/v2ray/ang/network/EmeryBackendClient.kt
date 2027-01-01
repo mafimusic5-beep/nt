@@ -1,15 +1,14 @@
 package com.v2ray.ang.network
 
+import android.util.Log
 import com.v2ray.ang.AppConfig
 import com.v2ray.ang.BuildConfig
 import com.v2ray.ang.dto.DeviceApiResponseBody
 import com.v2ray.ang.dto.ProfileApiResponseBody
-import com.v2ray.ang.dto.VpnConnectApiResponseBody
 import com.v2ray.ang.dto.VpnConnectRequestBody
 import com.v2ray.ang.dto.VpnConfigApiResponseBody
 import com.v2ray.ang.dto.VpnServerItemApiResponseBody
 import com.v2ray.ang.dto.VpnSessionControlRequestBody
-import com.v2ray.ang.dto.VpnSessionControlResponseBody
 import com.v2ray.ang.handler.EmeryAccessManager
 import com.v2ray.ang.handler.EmeryAccessProfile
 import com.v2ray.ang.handler.EmeryApiConfig
@@ -42,26 +41,41 @@ object EmeryBackendClient {
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .preventDeviceProofReplay()
         .build()
 
     // Region directory requests are deliberately cheap and bounded: a
     // slow backend must never freeze the picker for the global API timeout.
     // This client is only used for the public, idempotent region GET.
     private val regionsClient = client.newBuilder()
-        .connectTimeout(2, TimeUnit.SECONDS)
-        .readTimeout(3, TimeUnit.SECONDS)
-        .callTimeout(3, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
+        // Cold TV Wi-Fi/DNS/TLS startup can exceed three seconds even when
+        // the next request completes in milliseconds. Allow one cold start.
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    // Boot auto-connect must not monopolize its single worker mutex for
+    // 30 seconds while TV Wi-Fi is still obtaining real internet access.
+    // Device proof and complete inventory validation remain identical.
+    private val autoConnectProfileClient = client.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
         .build()
 
     // Heartbeats must not hold the network-change recovery loop for the
     // general API's 30-second read timeout when the physical link drops.
     // Retry/lease reacquisition is owned by the service, not by OkHttp.
     private val heartbeatClient = client.newBuilder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(7, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
+        // Signed POSTs must be retried by the service with a fresh nonce.
         .retryOnConnectionFailure(false)
         .build()
 
@@ -81,6 +95,7 @@ object EmeryBackendClient {
             .header("X-Emery-Device-Id", proof.deviceId)
             .header("X-Emery-Timestamp", proof.timestampMillis)
             .header("X-Emery-Nonce", proof.nonce)
+            .singleUseDeviceProof()
             .header("X-Emery-Signature", proof.signatureBase64)
             .header("X-Emery-Signature-Algorithm", proof.signatureAlgorithm)
             .header(AppConfig.SKRYON_APP_VERSION_HEADER, BuildConfig.SKRYON_VERSION_CODE.toString())
@@ -97,6 +112,7 @@ object EmeryBackendClient {
             .header("X-Emery-Device-Id", proof.deviceId)
             .header("X-Emery-Timestamp", proof.timestampMillis)
             .header("X-Emery-Nonce", proof.nonce)
+            .singleUseDeviceProof()
             .header("X-Emery-Signature", proof.signatureBase64)
             .header("X-Emery-Signature-Algorithm", proof.signatureAlgorithm)
             .header(AppConfig.SKRYON_APP_VERSION_HEADER, BuildConfig.SKRYON_VERSION_CODE.toString())
@@ -125,6 +141,7 @@ object EmeryBackendClient {
     suspend fun fetchProfile(
         accessKey: String,
         requireDeviceInventory: Boolean = false,
+        fastRecovery: Boolean = false,
     ): Result<EmeryAccessProfile> = withContext(Dispatchers.IO) {
         val key = accessKey.trim()
         if (key.isEmpty()) return@withContext Result.failure(IllegalStateException("bad_request"))
@@ -134,7 +151,8 @@ object EmeryBackendClient {
             baseUrlOverride = PUBLIC_DEVICE_API_BASE_URL,
         )
         try {
-            client.newCall(request).execute().use { response ->
+            val httpClient = if (fastRecovery) autoConnectProfileClient else client
+            httpClient.newCall(request).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (response.code == 404 || response.code == 405) {
                     // Background boot recovery must never downgrade a strict
@@ -318,34 +336,10 @@ object EmeryBackendClient {
             VpnConnectRequestBody(accessKey = key, serverId = serverId, trafficPolicy = policy),
         ) ?: "{}"
         val request = authorizedPost("/api/vpn/session/acquire", key, bodyJson)
-        try {
-            client.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                val parsed = JsonUtil.fromJson(raw, VpnConnectApiResponseBody::class.java)
-                val detail = try { JSONObject(raw).optString("detail") } catch (_: Exception) { "" }
-                val reason = parsed?.reason.orEmpty().ifBlank { parsed?.error.orEmpty() }.ifBlank { detail }
-                if (response.code == 401) return@withContext Result.failure(IllegalStateException(reason.ifBlank { "invalid_or_expired_key" }))
-                if (response.code == 404) return@withContext Result.failure(IllegalStateException(reason.ifBlank { "server_not_found" }))
-                if (response.code == 409) return@withContext Result.failure(IllegalStateException(reason.ifBlank { "server_config_unavailable" }))
-                if (!response.isSuccessful) return@withContext Result.failure(IllegalStateException(reason.ifBlank { "http_${response.code}" }))
-                val importText = parsed?.importText?.trim().orEmpty()
-                val sessionId = parsed?.sessionId?.trim().orEmpty()
-                if (importText.isEmpty() || sessionId.length < 16) {
-                    return@withContext Result.failure(IllegalStateException("server_config_unavailable"))
-                }
-                Result.success(
-                    ConnectPayload(
-                        serverId = parsed?.serverId ?: serverId,
-                        city = parsed?.city?.ifBlank { "Unknown" } ?: "Unknown",
-                        importText = importText,
-                        sessionId = sessionId,
-                        activeConnections = parsed?.activeConnections ?: 1,
-                        connectionsLimit = parsed?.connectionsLimit ?: 1,
-                    )
-                )
+        VpnSessionHttp.execute({ client.newCall(request).execute() }) { response ->
+            VpnSessionHttp.acquire(response, serverId) { metadata ->
+                if (BuildConfig.DEBUG) Log.i("SkryonSession", "acquire $metadata")
             }
-        } catch (_: IOException) {
-            Result.failure(IllegalStateException("network"))
         }
     }
 
@@ -367,27 +361,11 @@ object EmeryBackendClient {
         }
         val bodyJson = JsonUtil.toJson(VpnSessionControlRequestBody(session)) ?: "{}"
         val request = authorizedPost(path, key, bodyJson)
-        try {
-            // On loss/return of Wi-Fi or mobile data, this bounded heartbeat
-            // cannot stall the rest of the recovery process for 30 seconds.
-            val requestClient = if (path == "/api/vpn/session/heartbeat") {
-                heartbeatClient
-            } else {
-                client
+        val requestClient = if (path == "/api/vpn/session/heartbeat") heartbeatClient else client
+        VpnSessionHttp.execute({ requestClient.newCall(request).execute() }) { response ->
+            VpnSessionHttp.control(response) { metadata ->
+                if (BuildConfig.DEBUG) Log.i("SkryonSession", "${path.substringAfterLast('/')} $metadata")
             }
-            requestClient.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                val parsed = JsonUtil.fromJson(raw, VpnSessionControlResponseBody::class.java)
-                val reason = parsed?.reason.orEmpty().ifBlank { parsed?.error.orEmpty() }
-                if (!response.isSuccessful || parsed?.ok == false) {
-                    return@withContext Result.failure(
-                        IllegalStateException(reason.ifBlank { "http_${response.code}" })
-                    )
-                }
-                Result.success(Unit)
-            }
-        } catch (_: IOException) {
-            Result.failure(IllegalStateException("network"))
         }
     }
 

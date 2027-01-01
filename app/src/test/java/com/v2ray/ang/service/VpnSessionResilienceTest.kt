@@ -14,7 +14,7 @@ class VpnSessionResilienceTest {
 
     @Test
     fun `network interruptions never revoke an active VPN`() {
-        for (reason in listOf("network", "timeout", "http_408", "http_429", "http_500", "http_502", "http_503", "http_504")) {
+        for (reason in listOf("network", "timeout", "invalid_session_response", "http_408", "http_429", "http_500", "http_502", "http_503", "http_504")) {
             assertEquals(reason, VpnHeartbeatAction.RETRY, vpnHeartbeatAction(reason))
         }
     }
@@ -45,5 +45,12 @@ class VpnSessionResilienceTest {
         val gateV2 = "vless://uuid@127.0.0.1:10808?eg_assignment=13&eg_node=1"
         assertNotEquals(vpnImportFingerprint(gateV1), vpnImportFingerprint(gateV2))
         assertEquals(64, stable.length)
+    }
+
+    @Test fun temporaryPoolErrorsDuringSignedReacquisitionKeepTheTunnel() {
+        for (code in listOf("traffic_policy_not_applied", "no_server", "server_unavailable",
+            "no_healthy_node", "server_list_unavailable", "assigned_node_missing", "too_many_attempts")) {
+            assertEquals(code, VpnHeartbeatAction.RETRY, vpnHeartbeatAction(code))
+        }
     }
 }

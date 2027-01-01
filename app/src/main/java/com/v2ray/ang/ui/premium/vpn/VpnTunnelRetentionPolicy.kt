@@ -22,12 +22,21 @@ internal fun shouldReportUnexpectedVpnStop(
 ): Boolean = wasConnected && !serviceHeartbeatAlive && !coreRespondedRunning &&
     userWantsVpn && !stopRequested
 
-/** UI recreation must reuse a surviving Android VPN rather than acquiring another lease. */
+/** Reuse a live TUN, but do not mistake a persisted pulse for a live daemon.
+ * A fresh core reply or a new heartbeat proves liveness even when Android
+ * hides its own VPN network or the physical network is offline.
+ */
 internal fun shouldResumeExistingVpnTunnel(
     serviceAlive: Boolean,
     sessionPresent: Boolean,
     stopRequested: Boolean,
-): Boolean = serviceAlive && sessionPresent && !stopRequested
+    coreRespondedRunning: Boolean?,
+    vpnTransportPresent: Boolean?,
+    heartbeatAdvanced: Boolean,
+): Boolean = sessionPresent && !stopRequested && (
+    coreRespondedRunning == true || heartbeatAdvanced ||
+        (coreRespondedRunning == null && serviceAlive && vpnTransportPresent == true)
+    )
 
 /** Retry indefinitely but at a bounded rate until traffic is actually verified or the user stops. */
 internal fun vpnProbeRetryDelayMs(failedChecks: Int): Long {

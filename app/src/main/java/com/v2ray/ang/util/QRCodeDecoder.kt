@@ -26,6 +26,67 @@ object QRCodeDecoder {
      * @param size The size of the QR code bitmap.
      * @return The generated QR code bitmap, or null if an error occurs.
      */
+    /** Hybrid TV-only rendering; preserve QR structure and full quiet zone. */
+    fun createHybridQRCode(text: String, size: Int = 800): Bitmap? {
+        val styled = runCatching {
+            val encoded = com.google.zxing.qrcode.encoder.Encoder.encode(
+                text,
+                com.google.zxing.qrcode.decoder.ErrorCorrectionLevel.M,
+                mapOf(EncodeHintType.CHARACTER_SET to Charsets.UTF_8.name()),
+            )
+            val matrix = requireNotNull(encoded.matrix)
+            val n = matrix.width
+            val module = size / (n + 8)
+            require(module >= 4)
+            val start = (size - n * module) / 2
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bitmap)
+            canvas.drawColor(android.graphics.Color.WHITE)
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.BLACK
+            }
+            val centers = encoded.version.alignmentPatternCenters
+            fun structural(x: Int, y: Int): Boolean {
+                if ((x < 9 && y < 9) || (x >= n - 8 && y < 9) || (x < 9 && y >= n - 8)) return true
+                if (x == 6 || y == 6 || x == 8 || y == 8) return true
+                if (encoded.version.versionNumber >= 7 &&
+                    ((x >= n - 11 && y < 6) || (y >= n - 11 && x < 6))) return true
+                return centers.any { cx -> centers.any { cy ->
+                    kotlin.math.abs(x - cx) <= 2 && kotlin.math.abs(y - cy) <= 2
+                } }
+            }
+            val radius = module * 0.46f
+            val inset = module * 0.07f
+            for (y in 0 until n) for (x in 0 until n) {
+                if (matrix.get(x, y).toInt() != 1) continue
+                val l = (start + x * module).toFloat()
+                val t = (start + y * module).toFloat()
+                val r = l + module
+                val b = t + module
+                if (structural(x, y)) {
+                    canvas.drawRect(l, t, r, b, paint)
+                } else {
+                    canvas.drawRoundRect(l + inset, t + inset, r - inset, b - inset, radius, radius, paint)
+                }
+            }
+            val decoded = syncDecodeQRCode(bitmap) ?: runCatching {
+                val pixels = IntArray(size * size)
+                bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
+                val source = RGBLuminanceSource(size, size, pixels)
+                QRCodeReader().decode(BinaryBitmap(com.google.zxing.common.HybridBinarizer(source)), HINTS).text
+            }.getOrNull()
+            if (decoded == text) {
+                android.util.Log.i("SkryonQrStyle", "Hybrid renderer verified")
+                bitmap
+            } else {
+                android.util.Log.w("SkryonQrStyle", "Hybrid verification failed; using standard QR")
+                bitmap.recycle()
+                null
+            }
+        }.getOrNull()
+        return styled ?: createQRCode(text, size)
+    }
+
     fun createQRCode(text: String, size: Int = 800): Bitmap? {
         return runCatching {
             val hints = mapOf(EncodeHintType.CHARACTER_SET to Charsets.UTF_8)

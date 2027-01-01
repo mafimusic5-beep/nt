@@ -23,6 +23,13 @@ internal fun isPremiumVpnServiceStartAllowed(
     explicitUserStart: Boolean,
 ): Boolean = userRequestedConnection && (explicitUserStart || autoConnectEnabled)
 
+/** Only an authorized, user-requested system start may wait for a fresh backend lease. */
+internal fun shouldAwaitAuthenticatedSystemStart(
+    autoConnectEnabled: Boolean,
+    userRequestedConnection: Boolean,
+    vpnPermissionGranted: Boolean,
+): Boolean = autoConnectEnabled && userRequestedConnection && vpnPermissionGranted
+
 /** Protect a live VPN daemon from a worker running in another Android process. */
 internal fun isRecentSkryonServiceHeartbeat(lastSeenAt: Long, now: Long): Boolean =
     lastSeenAt > 0 && now - lastSeenAt in 0..20_000L
@@ -44,8 +51,10 @@ internal object SkryonVpnConnectionIntent {
         MmkvManager.encodeSettings(KEY_SERVICE_ALIVE_AT, 0L)
     }
 
+    fun vpnServiceHeartbeatAt(): Long = MmkvManager.decodeSettingsLong(KEY_SERVICE_ALIVE_AT, 0L)
+
     fun isVpnServiceAlive(): Boolean = isRecentSkryonServiceHeartbeat(
-        lastSeenAt = MmkvManager.decodeSettingsLong(KEY_SERVICE_ALIVE_AT, 0L),
+        lastSeenAt = vpnServiceHeartbeatAt(),
         now = System.currentTimeMillis(),
     )
 
@@ -70,6 +79,9 @@ internal object SkryonVpnConnectionIntent {
         MmkvManager.encodeSettings(KEY_CONNECT_IN_PROGRESS_SINCE, startedAt)
         return startedAt
     }
+
+    fun isConnectionAttemptCurrent(startedAt: Long): Boolean =
+        isArmed() && startedAt == MmkvManager.decodeSettingsLong(KEY_CONNECT_IN_PROGRESS_SINCE, 0L)
 
     fun finishConnectionAttemptIfStartedAt(startedAt: Long) {
         if (MmkvManager.decodeSettingsLong(KEY_CONNECT_IN_PROGRESS_SINCE, 0L) == startedAt) {

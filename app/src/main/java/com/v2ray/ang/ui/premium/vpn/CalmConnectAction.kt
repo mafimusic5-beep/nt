@@ -31,13 +31,13 @@ internal fun CalmConnectAction(
 ) {
     val label = when (state) {
         VpnConnectionState.Disconnected -> "Включить VPN"
-        VpnConnectionState.Connecting -> "Подключение.."
+        VpnConnectionState.Connecting -> "Отменить подключение"
         VpnConnectionState.Connected -> "Отключить VPN"
     }
 
     val shape = RoundedCornerShape(999.dp)
     val buttonHeight = if (tight) 54.dp else if (compact) 60.dp else 66.dp
-    val buttonEnabled = enabled && state != VpnConnectionState.Connecting && !checkingConnection
+    val buttonEnabled = enabled && !checkingConnection
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(

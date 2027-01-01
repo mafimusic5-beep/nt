@@ -6,6 +6,11 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.SystemClock
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.SocketTimeoutException
+import com.v2ray.ang.AppConfig
+import com.v2ray.ang.handler.SettingsManager
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 import kotlin.math.min
@@ -37,6 +42,53 @@ internal fun connectionQualityLabel(quality: PreVpnConnectionQuality?): String =
     PreVpnConnectionQuality.Critical -> "Исходная сеть: скорость ниже 8 Мбит/с"
     PreVpnConnectionQuality.Offline -> "Не удалось проверить исходную сеть"
     PreVpnConnectionQuality.Unknown -> "Скорость исходной сети не определена"
+}
+
+/** Phone advisory describes the underlying network, not the verified tunnel. */
+internal fun phoneConnectionQualityLabel(quality: PreVpnConnectionQuality?): String = when (quality) {
+    null -> "Проверяем качество сети…"
+    PreVpnConnectionQuality.Good -> "Скорость сети в норме"
+    PreVpnConnectionQuality.Unstable, PreVpnConnectionQuality.Critical -> "Плохое соединение"
+    PreVpnConnectionQuality.Offline, PreVpnConnectionQuality.Unknown -> "Не удалось оценить качество сети"
+}
+
+internal fun isPoorTvConnection(quality: PreVpnConnectionQuality?): Boolean =
+    quality == PreVpnConnectionQuality.Unstable ||
+        quality == PreVpnConnectionQuality.Critical ||
+        quality == PreVpnConnectionQuality.Offline
+
+internal fun tvConnectedTitle(quality: PreVpnConnectionQuality?): String =
+    if (isPoorTvConnection(quality)) "Подключено" else "Всё в порядке"
+
+internal fun tvConnectedSubtitle(quality: PreVpnConnectionQuality?): String =
+    if (isPoorTvConnection(quality)) "Плохое соединение" else "Ваше соединение безопасно"
+
+/** Require two consecutive usable samples before changing the TV advisory.
+ * A failed measurement neither clears an existing warning nor confirms a change.
+ */
+internal class TvConnectionQualityStabilizer(initial: PreVpnConnectionQuality? = null) {
+    var quality: PreVpnConnectionQuality? = initial
+        private set
+    private var pendingPoor: Boolean? = null
+    val needsConfirmation: Boolean get() = pendingPoor != null
+
+    fun record(sample: PreVpnConnectionQuality): PreVpnConnectionQuality? {
+        if (sample == PreVpnConnectionQuality.Unknown) {
+            pendingPoor = null
+            return quality
+        }
+        val poor = isPoorTvConnection(sample)
+        if (poor == isPoorTvConnection(quality)) {
+            quality = sample
+            pendingPoor = null
+        } else if (pendingPoor == poor) {
+            quality = sample
+            pendingPoor = null
+        } else {
+            pendingPoor = poor
+        }
+        return quality
+    }
 }
 
 data class PreVpnConnectionAssessment(
@@ -84,7 +136,10 @@ internal fun calculateDownloadedBandwidthKbps(downloadedBytes: Long, elapsedMs: 
         .toInt()
 }
 
-internal class PreVpnConnectionQualityChecker(context: Context) {
+internal class PreVpnConnectionQualityChecker(
+    context: Context,
+    private val measureTunnel: Boolean = false,
+) {
     private val connectivityManager =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
@@ -187,7 +242,13 @@ internal class PreVpnConnectionQualityChecker(context: Context) {
     private fun measureDownloadBandwidthKbps(network: Network): Int? {
         val url = "$DOWNLOAD_PROBE_URL&nonce=${SystemClock.elapsedRealtime()}"
         val connection = try {
-            network.openConnection(URL(url)) as? HttpsURLConnection ?: return null
+            val opened = if (measureTunnel) {
+                URL(url).openConnection(Proxy(Proxy.Type.SOCKS,
+                    InetSocketAddress(AppConfig.LOOPBACK, SettingsManager.getSocksPort())))
+            } else {
+                network.openConnection(URL(url))
+            }
+            opened as? HttpsURLConnection ?: return null
         } catch (_: Exception) {
             return null
         }
@@ -230,8 +291,14 @@ internal class PreVpnConnectionQualityChecker(context: Context) {
                     }
                 }
             }
+        } catch (_: SocketTimeoutException) {
+            // On TV, a successful HTTP response followed by a stalled partial
+            // transfer is a real poor-throughput sample, not a DNS/TLS failure.
+            if (!measureTunnel || startedAt == 0L || downloadedBytes <= 0L ||
+                SystemClock.elapsedRealtime() - startedAt < DOWNLOAD_MAX_MEASURE_MS) return null
+            completedSample = true
         } catch (_: Exception) {
-            // Endpoint failure or an interrupted transfer is not proof of poor user bandwidth.
+            // Endpoint failure alone is not proof of poor user bandwidth.
             return null
         } finally {
             connection.disconnect()
@@ -240,7 +307,7 @@ internal class PreVpnConnectionQualityChecker(context: Context) {
         if (
             startedAt == 0L ||
             !completedSample ||
-            downloadedBytes < DOWNLOAD_MIN_MEASURE_BYTES
+            downloadedBytes < (if (measureTunnel) 1L else DOWNLOAD_MIN_MEASURE_BYTES)
         ) {
             return null
         }

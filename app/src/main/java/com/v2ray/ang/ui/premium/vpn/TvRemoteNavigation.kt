@@ -22,6 +22,24 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
+internal val TvFocusStrokeColor = Color(0xFF176B43)
+internal val TvFocusStrokeWidth = 3.dp
+@Composable
+internal fun animatedTvFocusColor(focused: Boolean): Color {
+    val alpha by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (focused) 1f else 0f,
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 150),
+        label = "tvFocusOpacity",
+    )
+    return TvFocusStrokeColor.copy(alpha = alpha)
+}
+
+@Composable
+internal fun animatedTvFocusBorder(focused: Boolean): androidx.compose.foundation.BorderStroke? {
+    val color = animatedTvFocusColor(focused)
+    return if (color.alpha > 0f) androidx.compose.foundation.BorderStroke(TvFocusStrokeWidth, color) else null
+}
+
 /** Android TV / Google TV: DPAD is the default pointer, a touchscreen is optional. */
 internal fun isSkryonTelevision(context: Context): Boolean =
     context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
@@ -34,6 +52,7 @@ internal fun isSkryonTelevision(context: Context): Boolean =
  */
 internal fun Modifier.tvRemoteHighlight(
     shape: Shape = RoundedCornerShape(14.dp),
+    drawBorder: Boolean = true,
 ): Modifier = composed {
     val context = LocalContext.current
     val isTelevision = remember(context) { isSkryonTelevision(context) }
@@ -43,6 +62,7 @@ internal fun Modifier.tvRemoteHighlight(
         var focused by remember { mutableStateOf(false) }
         val requester = remember { BringIntoViewRequester() }
         val scope = rememberCoroutineScope()
+        val strokeColor = animatedTvFocusColor(focused && drawBorder)
         this
             .bringIntoViewRequester(requester)
             .onFocusChanged { state ->
@@ -52,8 +72,8 @@ internal fun Modifier.tvRemoteHighlight(
                 }
             }
             .border(
-                width = if (focused) 3.dp else 0.dp,
-                color = if (focused) Color(0xFF176B43) else Color.Transparent,
+                width = if (strokeColor.alpha > 0f) TvFocusStrokeWidth else 0.dp,
+                color = strokeColor,
                 shape = shape,
             )
     }

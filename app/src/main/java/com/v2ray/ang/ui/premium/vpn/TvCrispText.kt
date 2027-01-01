@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
+import android.provider.Settings
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
@@ -18,6 +19,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
@@ -66,10 +68,17 @@ internal fun TvCrispText(
     style: TextStyle = LocalTextStyle.current,
 ) {
     val context = LocalContext.current
-    val isTv = remember(context) {
-        val mode = context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+    val mode = LocalConfiguration.current.uiMode and Configuration.UI_MODE_TYPE_MASK
+    val isTv = remember(context, mode) {
         mode == Configuration.UI_MODE_TYPE_TELEVISION ||
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
+    // Native text is the default even on TV. Only opt into the legacy outline
+    // workaround when the system has explicitly enabled high-contrast text.
+    val highContrastEnabled = remember(context, mode, isTv) {
+        isTv && runCatching {
+            Settings.Secure.getInt(context.contentResolver, "high_text_contrast_enabled", 0) == 1
+        }.getOrDefault(false)
     }
     val density = LocalDensity.current
     val effectiveFontSize = if (fontSize.isSpecified) fontSize else style.fontSize
@@ -88,11 +97,36 @@ internal fun TvCrispText(
     // rendering, which preserves fallback fonts and decoration.
     val useVectorGlyphs = shouldDrawTvGlyphPaths(
         isTv = isTv,
+        highContrastEnabled = highContrastEnabled,
         text = text,
         hasDecoration = textDecoration != null || style.textDecoration != null,
         hasExplicitSize = effectiveFontSize.isSpecified,
         alpha = effectiveColor.alpha,
     )
+    // Fast path: no custom glyph paint, mutable layout state or drawing layer.
+    // Avoid dropping labels on GPU redraw and while scrolling TV settings.
+    if (!useVectorGlyphs) {
+        Text(
+            text = text,
+            modifier = modifier,
+            color = color,
+            fontSize = fontSize,
+            fontStyle = fontStyle,
+            fontWeight = fontWeight,
+            fontFamily = fontFamily,
+            letterSpacing = letterSpacing,
+            textDecoration = textDecoration,
+            textAlign = textAlign,
+            lineHeight = lineHeight,
+            overflow = overflow,
+            softWrap = softWrap,
+            maxLines = maxLines,
+            minLines = minLines,
+            onTextLayout = onTextLayout,
+            style = style,
+        )
+        return
+    }
     var measured by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
 
     val paint = remember(sizePx, effectiveColor, effectiveWeight, effectiveStyle) {
@@ -167,10 +201,11 @@ internal fun TvCrispText(
 /** Keep decorative vector rendering off unsupported text and non-TV devices. */
 internal fun shouldDrawTvGlyphPaths(
     isTv: Boolean,
+    highContrastEnabled: Boolean,
     text: String,
     hasDecoration: Boolean,
     hasExplicitSize: Boolean,
     alpha: Float,
 ): Boolean =
-    isTv && text.isNotEmpty() && !hasDecoration && hasExplicitSize && alpha > 0f &&
+    isTv && highContrastEnabled && text.isNotEmpty() && !hasDecoration && hasExplicitSize && alpha > 0f &&
         text.none { Character.isSurrogate(it) }

@@ -68,4 +68,13 @@ class VpnRegionAvailabilityTest {
         )
         assertFalse(state.connectButtonEnabled)
     }
+
+    @Test
+    fun disconnectKeepsConnectDisabledUntilShutdownFinishes() {
+        val disconnecting = VpnDemoData.connectedState().copy(disconnectInProgress = true)
+        assertFalse(disconnecting.connectButtonEnabled)
+        val stopped = disconnecting.copy(connectionState = VpnConnectionState.Disconnected)
+        assertFalse(stopped.connectButtonEnabled)
+        assertTrue(stopped.copy(disconnectInProgress = false).connectButtonEnabled)
+    }
 }

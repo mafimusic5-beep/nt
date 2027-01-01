@@ -1,6 +1,7 @@
 package com.v2ray.ang.ui.premium
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.graphics.Color as AndroidColor
 import android.net.VpnService
 import android.os.Bundle
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -53,6 +55,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -87,6 +90,20 @@ import org.json.JSONObject
 private enum class EmeryRoute { Splash, Activation, RegionalPolicy, Home }
 
 class PremiumActivity : ComponentActivity() {
+    override fun onStop() {
+        super.onStop()
+        val manager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        if (!isChangingConfigurations && !isFinishing &&
+            isSkryonTv() && manager.isLowRamDevice &&
+            com.v2ray.ang.handler.SkryonVpnConnectionIntent.isVpnServiceAlive() &&
+            onVpnPermissionGranted == null
+        ) {
+            // The VPN runs in its own foreground service. Release the TV UI,
+            // not the service or the authenticated lease.
+            finish()
+        }
+    }
+
 
     private var onVpnPermissionGranted: (() -> Unit)? = null
 
@@ -103,6 +120,7 @@ class PremiumActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lifecycle.addObserver(com.v2ray.ang.update.UpdatePrompts(this))
 
         val systemBarsColor = AndroidColor.rgb(255, 255, 255)
         WindowCompat.setDecorFitsSystemWindows(window, true)
@@ -133,7 +151,7 @@ class PremiumActivity : ComponentActivity() {
                         V2RayServiceManager.startVService(this, guid)
                     },
                     stopVpnService = {
-                        V2RayServiceManager.stopVService(this)
+                        V2RayServiceManager.stopVServiceRuntime(this)
                     },
                 )
             }
@@ -392,9 +410,34 @@ private fun RegionalPolicyOnboardingScreen(
     onContinue: suspend (RegionalPolicyMode) -> Result<Unit>,
 ) {
     val coroutineScope = rememberCoroutineScope()
-    var selectedMode by remember(initialMode) { mutableStateOf(initialMode) }
+    val isTv = isSkryonTelevision(LocalContext.current)
+    var selectedMode by remember(initialMode, isTv) { mutableStateOf(if (isTv) null else initialMode) }
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf("") }
+    if (isSkryonTelevision(LocalContext.current)) {
+        TvRegionalPolicySetup(
+            selectedMode = selectedMode,
+            saving = saving,
+            error = saveError,
+            onSelect = { selectedMode = it },
+            onContinue = {
+                val mode = selectedMode
+                if (mode != null && !saving) {
+                    saveError = ""
+                    saving = true
+                    coroutineScope.launch {
+                        val result = onContinue(mode)
+                        saving = false
+                        if (result.isFailure) {
+                            saveError = "Не удалось сохранить выбранную политику. Повторите."
+                        }
+                    }
+                }
+            },
+        )
+        return
+    }
+
 
     BoxWithConstraints(
         modifier = Modifier
@@ -403,18 +446,34 @@ private fun RegionalPolicyOnboardingScreen(
             .navigationBarsPadding(),
     ) {
         val compact = maxHeight < 760.dp
+        val headerCompact = maxHeight < 830.dp
+        val headerStartOffset = (if (maxHeight < 730.dp) 18.dp else 24.dp) - (if (compact) 20.dp else 24.dp)
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = if (compact) 20.dp else 24.dp, vertical = if (compact) 20.dp else 28.dp),
+                .padding(
+                    start = if (compact) 20.dp else 24.dp,
+                    end = if (compact) 20.dp else 24.dp,
+                    top = 0.dp,
+                    bottom = if (compact) 20.dp else 28.dp,
+                ),
         ) {
-            Text(
-                text = "Skryon",
-                style = MaterialTheme.typography.headlineSmall,
-                color = Color(0xFF111319),
-                fontWeight = FontWeight.Bold,
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = if (headerCompact) 48.dp else 54.dp)
+                    .offset(x = headerStartOffset),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Skryon",
+                    style = if (headerCompact) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium,
+                    color = Color(0xFF111319),
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
             Spacer(Modifier.height(if (compact) 24.dp else 34.dp))
             Text(
                 text = "Настройка режима",
@@ -551,16 +610,17 @@ private fun RegionalPolicyOnboardingScreen(
 }
 
 @Composable
-private fun OnboardingPolicyChoice(
+internal fun OnboardingPolicyChoice(
     selected: Boolean,
     enabled: Boolean,
     title: String,
     description: String,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(16.dp)
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(if (selected) Color(0xFFF0F7F6) else Color.White)
@@ -633,10 +693,11 @@ private fun ActivationScreen(
 ) {
     val context = LocalContext.current
     val tv = remember(context) { isSkryonTelevision(context) }
-    val codeFocusRequester = remember { FocusRequester() }
-    LaunchedEffect(tv) {
-        if (tv) codeFocusRequester.requestFocus()
+    if (tv) {
+        TvPairingScreen(onActivated = onActivated)
+        return
     }
+    val codeFocusRequester = remember { FocusRequester() }
     var code by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var diagnostic by remember { mutableStateOf<SkryonActivationDiagnostic?>(null) }
@@ -686,6 +747,36 @@ private fun ActivationScreen(
                     ),
                 ),
         )
+
+        // Phone-only hero. The original 1024 x 1536 artwork has visible
+        // content between approximately 14.5% and 80.3% of its height.
+        // Size and position the visible artwork, not its transparent margins.
+        val heroTop = if (compact) 60.dp else 72.dp
+        val heroBottom = maxHeight - cardHeight
+        val heroSpace = (heroBottom - heroTop).coerceAtLeast(0.dp)
+        val imageHeight = minOf(
+            heroSpace * 1.166f,
+            maxWidth * 0.90f * 1.5f,
+            600.dp,
+        )
+        if (imageHeight > 0.dp) {
+            val imageWidth = imageHeight * (2f / 3f)
+            val bottomGap = heroSpace * 0.06f
+            val imageTop = heroBottom - bottomGap - imageHeight * 0.803f
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(
+                    id = com.v2ray.ang.R.drawable.skryon_panther_activation,
+                ),
+                contentDescription = null,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(y = imageTop)
+                    .width(imageWidth)
+                    .height(imageHeight),
+                alignment = Alignment.CenterEnd,
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+            )
+        }
 
         Column(
             modifier = Modifier
@@ -765,16 +856,24 @@ private fun ActivationScreen(
                         error = "Введите код полностью"
                         diagnostic = null
                     } else {
+                        val submittedCode = code
+                        isLoading = true
+                        error = ""
+                        diagnostic = null
                         scope.launch {
-                            isLoading = true
-                            error = ""
-                            diagnostic = null
-                            val result = onActivated(code)
-                            if (!result.ok) {
-                                error = result.error.ifBlank { "Ошибка активации" }
-                                diagnostic = result.diagnostic
+                            try {
+                                val result = onActivated(submittedCode)
+                                if (!result.ok) {
+                                    error = result.error.ifBlank { "Ошибка активации" }
+                                    diagnostic = result.diagnostic
+                                }
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                error = "Не удалось выполнить активацию. Попробуйте снова."
+                            } finally {
+                                isLoading = false
                             }
-                            isLoading = false
                         }
                     }
                 },
@@ -787,17 +886,43 @@ private fun ActivationScreen(
                 colors = ButtonDefaults.buttonColors(
                     containerColor = Color(0xFF08090B),
                     contentColor = Color.White,
-                    disabledContainerColor = Color(0xFF2D3036),
+                    disabledContainerColor = Color(0xFF08090B),
                     disabledContentColor = Color.White,
                 ),
             ) {
-                Text(
-                    text = if (isLoading) "Проверка..." else "Войти",
-                    style = TextStyle(
-                        fontSize = if (compact) 22.sp else 25.sp,
-                        fontWeight = FontWeight.Medium,
-                    ),
-                )
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    androidx.compose.animation.Crossfade(
+                        targetState = isLoading,
+                        modifier = Modifier.fillMaxSize(),
+                        animationSpec = androidx.compose.animation.core.tween(durationMillis = 180),
+                        label = "activationButtonState",
+                    ) { loading ->
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (loading) "Проверка…" else "Войти",
+                                style = TextStyle(
+                                    fontSize = if (compact) 22.sp else 25.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    textAlign = TextAlign.Center,
+                                ),
+                                maxLines = 1,
+                            )
+                            if (loading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(20.dp),
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -864,9 +989,11 @@ private fun ActivationCodeSlots(
         groups.forEachIndexed { groupIndex, groupSize ->
             repeat(groupSize) {
                 val char = code.getOrNull(index)?.toString().orEmpty()
+                val active = index == code.length
                 index += 1
                 CodeCharacterSlot(
                     char = char,
+                    active = active,
                     compact = compact,
                 )
             }
@@ -889,6 +1016,7 @@ private fun ActivationCodeSlots(
 @Composable
 private fun CodeCharacterSlot(
     char: String,
+    active: Boolean,
     compact: Boolean,
 ) {
     val characterState = rememberActivationCharacterState(char)
@@ -916,18 +1044,18 @@ private fun CodeCharacterSlot(
         Box(
             modifier = Modifier
                 .width(if (compact) 19.dp else 23.dp)
-                .height(1.35.dp),
+                .height(1.75.dp),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xFFC4C9D0)),
+                    .background(Color(0xFFA8ADB4), RoundedCornerShape(50)),
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .alpha(characterState.underlineAlpha)
-                    .background(Color(0xFF111319)),
+                    .alpha(if (active) 1f else characterState.underlineAlpha)
+                    .background(Color(0xFF111319), RoundedCornerShape(50)),
             )
         }
     }

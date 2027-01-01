@@ -277,6 +277,7 @@ data class VpnMainUiState(
     val locationsLoading: Boolean = false,
     val locationsError: String = "",
     val regionsLastUpdatedAtMillis: Long = 0L,
+    val disconnectInProgress: Boolean = false,
 ) {
     val formattedDuration: String
         get() {
@@ -313,7 +314,7 @@ data class VpnMainUiState(
         }
 
     val connectButtonEnabled: Boolean
-        get() = when (connectionState) {
+        get() = !disconnectInProgress && when (connectionState) {
             VpnConnectionState.Disconnected -> activationKey.isNotBlank() &&
                 if (randomRegion) {
                     locations.any {
@@ -324,7 +325,7 @@ data class VpnMainUiState(
                     selectedLocation.id.toLongOrNull() != null &&
                         selectedLocation.availability == VpnRegionAvailability.AVAILABLE
                 }
-            VpnConnectionState.Connecting -> false
+            VpnConnectionState.Connecting -> true
             VpnConnectionState.Connected -> true
         }
 
@@ -348,7 +349,7 @@ object VpnDemoData {
     )
 
     fun disconnectedState(): VpnMainUiState = VpnMainUiState(
-        activationKey = "EVPN-24H9-X2Q7",
+        activationKey = "Preview",
         locations = locations,
         selectedLocation = locations.first(),
         connectionState = VpnConnectionState.Disconnected,
@@ -356,7 +357,7 @@ object VpnDemoData {
     )
 
     fun connectedState(): VpnMainUiState = VpnMainUiState(
-        activationKey = "EVPN-24H9-X2Q7",
+        activationKey = "Preview",
         locations = locations,
         selectedLocation = locations.first(),
         connectionState = VpnConnectionState.Connected,

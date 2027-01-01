@@ -429,4 +429,6 @@
         <item>WebDAV</item>
     </string-array>
 
+    <string name="vpn_starting_notification">Подключение</string>
+    <string name="vpn_recovery_notification">Восстановление VPN</string>
 </resources>
