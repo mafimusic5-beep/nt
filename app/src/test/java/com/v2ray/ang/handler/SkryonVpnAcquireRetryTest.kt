@@ -23,7 +23,7 @@ class SkryonVpnAcquireRetryTest {
     @Test
     fun `ambiguous failures must not duplicate a possibly acquired lease`() {
         for (reason in listOf(
-            "timeout", "http_500", "http_503",
+            "timeout", "http_500", "http_503", "invalid_session_response",
             "pool_backend_unreachable", "credential_install_failed",
             "invalid_or_expired_key", "device_mismatch", "device_replay_detected", "device_signature_invalid", "device_timestamp_invalid", "concurrent_limit_reached",
             null,

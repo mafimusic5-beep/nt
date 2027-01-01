@@ -72,7 +72,7 @@ internal fun skryonConnectFailureMessage(reason: String?): String {
         "device_gate_config_invalid", "import_failed" ->
             "Защищённый VPN-туннель пока не готов. Сервер должен подтвердить настройку."
         "pool_backend_unreachable", "server_list_unavailable", "http_502", "http_503",
-        "http_504", "http_500", "network", "timeout" ->
+        "http_504", "http_500", "network", "timeout", "invalid_session_response" ->
             "Сервер временно недоступен. Проверьте интернет и повторите подключение."
         "vpn_session_expired", "vpn_session_mismatch" ->
             "VPN-сессия устарела. Подключитесь ещё раз."

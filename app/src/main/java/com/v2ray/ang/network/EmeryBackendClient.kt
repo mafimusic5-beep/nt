@@ -1,15 +1,14 @@
 package com.v2ray.ang.network
 
+import android.util.Log
 import com.v2ray.ang.AppConfig
 import com.v2ray.ang.BuildConfig
 import com.v2ray.ang.dto.DeviceApiResponseBody
 import com.v2ray.ang.dto.ProfileApiResponseBody
-import com.v2ray.ang.dto.VpnConnectApiResponseBody
 import com.v2ray.ang.dto.VpnConnectRequestBody
 import com.v2ray.ang.dto.VpnConfigApiResponseBody
 import com.v2ray.ang.dto.VpnServerItemApiResponseBody
 import com.v2ray.ang.dto.VpnSessionControlRequestBody
-import com.v2ray.ang.dto.VpnSessionControlResponseBody
 import com.v2ray.ang.handler.EmeryAccessManager
 import com.v2ray.ang.handler.EmeryAccessProfile
 import com.v2ray.ang.handler.EmeryApiConfig
@@ -337,34 +336,10 @@ object EmeryBackendClient {
             VpnConnectRequestBody(accessKey = key, serverId = serverId, trafficPolicy = policy),
         ) ?: "{}"
         val request = authorizedPost("/api/vpn/session/acquire", key, bodyJson)
-        try {
-            client.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                val parsed = JsonUtil.fromJson(raw, VpnConnectApiResponseBody::class.java)
-                val detail = try { JSONObject(raw).optString("detail") } catch (_: Exception) { "" }
-                val reason = parsed?.reason.orEmpty().ifBlank { parsed?.error.orEmpty() }.ifBlank { detail }
-                if (response.code == 401) return@withContext Result.failure(IllegalStateException(reason.ifBlank { "invalid_or_expired_key" }))
-                if (response.code == 404) return@withContext Result.failure(IllegalStateException(reason.ifBlank { "server_not_found" }))
-                if (response.code == 409) return@withContext Result.failure(IllegalStateException(reason.ifBlank { "server_config_unavailable" }))
-                if (!response.isSuccessful) return@withContext Result.failure(IllegalStateException(reason.ifBlank { "http_${response.code}" }))
-                val importText = parsed?.importText?.trim().orEmpty()
-                val sessionId = parsed?.sessionId?.trim().orEmpty()
-                if (importText.isEmpty() || sessionId.length < 16) {
-                    return@withContext Result.failure(IllegalStateException("server_config_unavailable"))
-                }
-                Result.success(
-                    ConnectPayload(
-                        serverId = parsed?.serverId ?: serverId,
-                        city = parsed?.city?.ifBlank { "Unknown" } ?: "Unknown",
-                        importText = importText,
-                        sessionId = sessionId,
-                        activeConnections = parsed?.activeConnections ?: 1,
-                        connectionsLimit = parsed?.connectionsLimit ?: 1,
-                    )
-                )
+        VpnSessionHttp.execute({ client.newCall(request).execute() }) { response ->
+            VpnSessionHttp.acquire(response, serverId) { metadata ->
+                if (BuildConfig.DEBUG) Log.i("SkryonSession", "acquire $metadata")
             }
-        } catch (_: IOException) {
-            Result.failure(IllegalStateException("network"))
         }
     }
 
@@ -386,27 +361,11 @@ object EmeryBackendClient {
         }
         val bodyJson = JsonUtil.toJson(VpnSessionControlRequestBody(session)) ?: "{}"
         val request = authorizedPost(path, key, bodyJson)
-        try {
-            // On loss/return of Wi-Fi or mobile data, this bounded heartbeat
-            // cannot stall the rest of the recovery process for 30 seconds.
-            val requestClient = if (path == "/api/vpn/session/heartbeat") {
-                heartbeatClient
-            } else {
-                client
+        val requestClient = if (path == "/api/vpn/session/heartbeat") heartbeatClient else client
+        VpnSessionHttp.execute({ requestClient.newCall(request).execute() }) { response ->
+            VpnSessionHttp.control(response) { metadata ->
+                if (BuildConfig.DEBUG) Log.i("SkryonSession", "${path.substringAfterLast('/')} $metadata")
             }
-            requestClient.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                val parsed = JsonUtil.fromJson(raw, VpnSessionControlResponseBody::class.java)
-                val reason = parsed?.reason.orEmpty().ifBlank { parsed?.error.orEmpty() }
-                if (!response.isSuccessful || parsed?.ok == false) {
-                    return@withContext Result.failure(
-                        IllegalStateException(reason.ifBlank { "http_${response.code}" })
-                    )
-                }
-                Result.success(Unit)
-            }
-        } catch (_: IOException) {
-            Result.failure(IllegalStateException("network"))
         }
     }
 
